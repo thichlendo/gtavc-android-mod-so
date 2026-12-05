@@ -1,0 +1,74 @@
+name: Build and Release libMyMod.so (armeabi-v7a)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-so:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK r27 & verify SDK tools
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "SDK_ROOT=$SDK_ROOT"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --install "ndk;27.2.12479018" "build-tools;34.0.0" "platforms;android-34" > /dev/null
+          NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$SDK_ROOT/platforms/android-34/android.jar" >> "$GITHUB_ENV"
+          echo "D8_BIN=$SDK_ROOT/build-tools/34.0.0/d8" >> "$GITHUB_ENV"
+
+      - name: Compile Android Overlay DEX and embed into C++ header
+        run: |
+          mkdir -p build/classes build/dex src/generated
+          javac -source 8 -target 8 -cp "$ANDROID_JAR" -d build/classes \
+            java/com/mymod/gtavc/OverlayManager.java
+          "$D8_BIN" --min-api 21 --lib "$ANDROID_JAR" --output build/dex \
+            $(find build/classes -name '*.class')
+          python3 tools/dex_to_header.py build/dex/classes.dex src/generated/overlay_dex.h
+
+      - name: Configure and Build libMyMod.so (armeabi-v7a, Release)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-21 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Strip debug symbols and verify ELF output
+        run: |
+          LLVM_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$LLVM_BIN/llvm-strip" --strip-unneeded build/libMyMod.so
+          ls -lh build/libMyMod.so
+          file build/libMyMod.so
+          "$LLVM_BIN/llvm-nm" -D build/libMyMod.so | grep JNI_OnLoad
+
+      - name: Publish bare libMyMod.so to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-so
+          name: libMyMod.so (armeabi-v7a)
+          body: |
+            Thư viện động `libMyMod.so` kiến trúc 32-bit (`armeabi-v7a`, Android API 21+) cho *GTA: Vice City* Android (`com.rockstargames.gtavc` / `libGTAVC.so`).
+            - Tự động quét `.dynsym` + `dlsym` tương thích nhiều phiên bản (`v1.09` – `v1.12`) và ghi log tại `/storage/emulated/0/Android/data/com.rockstargames.gtavc/files/mymod_symbols.log`.
+            - Phụ đề nổi Tiếng Việt chuẩn Android `TextView` + Lồng tiếng tự động `TextToSpeech` (`vi-VN`), không đụng vào `CFont`.
+            - Menu Mod Tiếng Việt (chạm 1 ngón 4 lần trong 600ms) + Gọi xe đầy đủ ID 130–236 + Vòng tròn chọn súng GTA V (nhấn giữ góc trên phải > 200ms).
+          files: build/libMyMod.so
+          make_latest: true

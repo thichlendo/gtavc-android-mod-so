@@ -1,0 +1,11 @@
+# Build artifacts
+build/
+.cxx/
+*.o
+*.so
+*.dex
+*.jar
+*.class
+*.apk
+*.obb
+src/generated/
