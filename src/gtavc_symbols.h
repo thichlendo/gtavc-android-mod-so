@@ -20,15 +20,32 @@ constexpr uintptr_t kPlayerInfoDisplayMoney    = 0xA4;  // int32_t m_nDisplayMon
 constexpr uintptr_t kPlayerInfoMaxHealth       = 0x143; // uint8_t m_nMaxHealth (default 100)
 constexpr uintptr_t kPlayerInfoMaxArmour       = 0x144; // uint8_t m_nMaxArmour (default 100)
 
-// CEntity / CPhysical (base of both CPed and CVehicle)
-constexpr uintptr_t kEntityPos                 = 0x34;  // CVector m_pos
+// CPlaceable / CEntity / CPhysical (base of both CPed and CVehicle)
+constexpr uintptr_t kEntityMatrix              = 0x04;  // CMatrix m_matrix (4x4 padded vectors)
+constexpr uintptr_t kEntityRight               = 0x04;  // CVector m_matrix.right (X axis)
+constexpr uintptr_t kEntityForward             = 0x14;  // CVector m_matrix.up (Y axis = forward in GTA)
+constexpr uintptr_t kEntityUp                  = 0x24;  // CVector m_matrix.at (Z axis = up in GTA)
+constexpr uintptr_t kEntityPos                 = 0x34;  // CVector m_matrix.pos
+constexpr uintptr_t kEntityRwObject            = 0x4C;  // RwObject* / RpClump* m_pRwObject
 constexpr uintptr_t kEntityFlags56             = 0x56;  // bit 1 (0x02) = bExplosionProof
 constexpr uintptr_t kEntityFlags57             = 0x57;  // bit 1 (0x02) = bBulletProof, bit 2 (0x04) = bFireProof,
                                                         // bit 3 (0x08) = bCollisionProof, bit 4 (0x10) = bMeleeProof
+constexpr uintptr_t kEntityModelIndex          = 0x60;  // int16_t m_nModelIndex
 constexpr uint8_t   kProofMask56               = 0x02u; // bExplosionProof
 constexpr uint8_t   kProofMask57               = 0x1Eu; // bBulletProof | bFireProof | bCollisionProof | bMeleeProof
+constexpr uintptr_t kPhysicalMoveSpeed         = 0x74;  // CVector m_vecMoveSpeed (float x, y, z)
+constexpr uintptr_t kPhysicalTurnSpeed         = 0x80;  // CVector m_vecTurnSpeed (float x, y, z)
+constexpr uintptr_t kPhysicalMass              = 0xBC;  // float m_fMass
+
+// CBaseModelInfo
+constexpr uintptr_t kModelInfoName             = 0x04;  // char m_szName[24]
+constexpr uintptr_t kModelInfoType             = 0x38;  // uint8_t m_type (6=Vehicle, 7=Ped)
+constexpr size_t    kMaxModelInfoCount         = 6500;  // ms_modelInfoPtrs size = 26000 bytes
 
 // CPed / CPlayerPed
+constexpr uintptr_t kPedWeaponModel            = 0x1F0; // RpAtomic* m_pWeaponModel
+constexpr uintptr_t kPedAnimGroup              = 0x1F4; // uint32_t m_animGroup
+constexpr uintptr_t kPedState                  = 0x244; // uint32_t m_ePedState (0x38 = entering/in car)
 constexpr uintptr_t kPedHealth                 = 0x354; // float m_fHealth
 constexpr uintptr_t kPedArmour                 = 0x358; // float m_fArmour
 constexpr uintptr_t kPedMyVehicle              = 0x3A8; // CVehicle* m_pMyVehicle
@@ -42,6 +59,7 @@ constexpr uintptr_t kWeaponAmmoInClip          = 0x08;  // uint32_t m_nAmmoInCli
 constexpr uintptr_t kWeaponTotalAmmo           = 0x0C;  // uint32_t m_nTotalAmmo
 constexpr uintptr_t kPedCurrentWeapon          = 0x504; // int8_t m_nCurrentWeapon (slot index)
 constexpr uintptr_t kPlayerPedWanted           = 0x5F8; // CWanted* m_pWanted
+constexpr uintptr_t kPlayerPedMinigunBarrel    = 0x71C; // RpAtomic* m_pMinigunBarrel
 
 // CWanted
 constexpr uintptr_t kWantedLevel               = 0x20;  // int32_t m_nWantedLevel (0..6)
@@ -52,9 +70,42 @@ constexpr uintptr_t kWeaponInfoModelId1        = 0x54;  // int32_t m_nModelId
 constexpr uintptr_t kWeaponInfoModelId2        = 0x58;  // int32_t m_nModelId2 (e.g. minigun2 barrel)
 constexpr uintptr_t kWeaponInfoSlot            = 0x60;  // uint32_t m_nWeaponSlot
 
-// CVehicle
+// tHandlingData
+constexpr uintptr_t kHandlingEngineAccel       = 0x80;  // float m_fEngineAcceleration (game units)
+constexpr uintptr_t kHandlingMaxVelocity       = 0x84;  // float m_fMaxVelocity (game units)
+constexpr uintptr_t kHandlingBrakeDecel        = 0x94;  // float m_fBrakeDeceleration
+constexpr uintptr_t kHandlingFlags             = 0xCC;  // uint32_t m_nFlags (bit 4 = 0x10 NO_DOORS)
+constexpr uint32_t  kHandlingFlagNoDoors       = 0x10u;
+
+// CVehicle / CAutomobile / CBike
+constexpr uintptr_t kVehicleHandlingData       = 0x124; // tHandlingData* m_pHandlingData
+constexpr uintptr_t kVehicleSteerAngle         = 0x1F0; // float m_fSteerAngle
+constexpr uintptr_t kVehicleGasPedal           = 0x1F4; // float m_fGasPedal (-1..1)
+constexpr uintptr_t kVehicleBrakePedal         = 0x1F8; // float m_fBrakePedal (0..1)
+constexpr uintptr_t kVehicleFlags1FD           = 0x1FD; // bit 5 (0x20) = bIsHandbrakeOn
+constexpr uintptr_t kVehicleFlags1FF           = 0x1FF; // bit 1 (0x02) = bIsDamaged, bit 6 (0x40) = bCanBeDamaged
+constexpr uintptr_t kVehicleFlags201           = 0x201; // bit 1 (0x02) = bTyresDontBurst
+constexpr uint8_t   kVehicleHandbrakeBit       = 0x20u;
+constexpr uint8_t   kVehicleIsDamagedBit       = 0x02u;
+constexpr uint8_t   kVehicleCanBeDamagedBit    = 0x40u;
+constexpr uint8_t   kVehicleTyresDontBurstBit  = 0x02u;
 constexpr uintptr_t kVehicleHealth             = 0x208; // float m_fHealth (1000.0f full)
+constexpr uintptr_t kVehicleSteerInput         = 0x29C; // float m_fSteerInput (-1..1)
 constexpr uintptr_t kVehicleClass              = 0x2A0; // uint32_t (0=Automobile, 1=Boat, 2=Train, 3=Heli, 4=Plane, 5=Bike)
+
+// CAutomobile::m_damageManager (CDamageManager at +0x2A4)
+constexpr uintptr_t kAutoDamageManager         = 0x2A4;
+constexpr uintptr_t kDmgEngineStatus           = 0x04;  // uint8_t m_nEngineStatus (0 = ok, 250 = dead)
+constexpr uintptr_t kDmgWheelStatus            = 0x05;  // uint8_t m_anWheelsStatus[4] (+0x05..+0x08)
+constexpr uintptr_t kDmgDoorStatus             = 0x09;  // uint8_t m_anDoorsStatus[6] (+0x09..+0x0E)
+constexpr uintptr_t kDmgLightStatus            = 0x10;  // uint32_t m_nLightsStatus (2 bits/light)
+constexpr uintptr_t kDmgPanelStatus            = 0x14;  // uint32_t m_nPanelsStatus (4 bits/panel)
+constexpr uintptr_t kAutoNumContactWheels      = 0x5C9; // uint8_t m_nNumContactWheels (0..4)
+
+// CBike
+constexpr uintptr_t kBikeWheelStatus           = 0x330; // uint8_t m_anWheelDamageState[2] (+0x330..+0x331)
+constexpr uintptr_t kBikeLeanInput             = 0x478; // float Up/Down lean input (-1..1)
+constexpr uintptr_t kBikeFlags488              = 0x488; // bit 6 (0x40) cleared in CBike::Fix()
 } // namespace GtAvcOffsets
 
 enum class TextParamEncoding {
@@ -92,6 +143,7 @@ struct GtAvcSymbols {
     GtAvcSymbolEntry gameProcess;            // CGame::Process
     GtAvcSymbolEntry timerUpdate;            // CTimer::Update
     GtAvcSymbolEntry ms_fTimeScale;          // CTimer::ms_fTimeScale
+    GtAvcSymbolEntry ms_fTimeStep;           // CTimer::ms_fTimeStep
 
     // Player & world
     GtAvcSymbolEntry worldPlayers;           // CWorld::Players
@@ -101,15 +153,38 @@ struct GtAvcSymbols {
     GtAvcSymbolEntry findPlayerCoors;        // FindPlayerCoors
     GtAvcSymbolEntry worldAdd;               // CWorld::Add
 
-    // Weapons & streaming
+    // Weapons, streaming, ped models & outfits
     GtAvcSymbolEntry pedGiveWeapon;          // CPed::GiveWeapon
     GtAvcSymbolEntry pedSetAmmo;             // CPed::SetAmmo
     GtAvcSymbolEntry pedSetCurrentWeapon;    // CPed::SetCurrentWeapon
     GtAvcSymbolEntry pedClearWeapons;        // CPed::ClearWeapons
+    GtAvcSymbolEntry pedAddWeaponModel;      // CPed::AddWeaponModel
+    GtAvcSymbolEntry pedRemoveWeaponModel;   // CPed::RemoveWeaponModel
+    GtAvcSymbolEntry pedSetModelIndex;       // CPed::SetModelIndex
+    GtAvcSymbolEntry pedDeleteRwObject;      // CPed::DeleteRwObject
+    GtAvcSymbolEntry pedUndress;             // CPed::Undress(const char*)
+    GtAvcSymbolEntry pedDress;               // CPed::Dress()
+    GtAvcSymbolEntry changePlayerModel;      // ChangePlayerModel(const char*)
     GtAvcSymbolEntry getWeaponInfo;          // CWeaponInfo::GetWeaponInfo
+    GtAvcSymbolEntry modelInfoPtrs;          // CModelInfo::ms_modelInfoPtrs
     GtAvcSymbolEntry requestModel;           // CStreaming::RequestModel
+    GtAvcSymbolEntry requestSpecialModel;    // CStreaming::RequestSpecialModel
     GtAvcSymbolEntry loadAllRequestedModels; // CStreaming::LoadAllRequestedModels
     GtAvcSymbolEntry setModelIsDeletable;    // CStreaming::SetModelIsDeletable
+    GtAvcSymbolEntry extraObjectsDir;        // CStreaming::ms_pExtraObjectsDir
+    GtAvcSymbolEntry directoryFindItem;      // CDirectory::FindItem
+
+    // Vehicle physics, flying & damage
+    GtAvcSymbolEntry vehicleAllDodosCheat;   // CVehicle::bAllDodosCheat (COMEFLYWITHME)
+    GtAvcSymbolEntry vehicleFlyingControl;   // CVehicle::FlyingControl
+    GtAvcSymbolEntry physicalApplyMoveForce; // CPhysical::ApplyMoveForce
+    GtAvcSymbolEntry damageResetStatus;      // CDamageManager::ResetDamageStatus
+    GtAvcSymbolEntry padGetPad;              // CPad::GetPad
+    GtAvcSymbolEntry padGetAccelerate;       // CPad::GetAccelerate
+    GtAvcSymbolEntry padGetBrake;            // CPad::GetBrake
+    GtAvcSymbolEntry padGetSteeringLR;       // CPad::GetSteeringLeftRight
+    GtAvcSymbolEntry padGetSteeringUD;       // CPad::GetSteeringUpDown
+    GtAvcSymbolEntry padGetHandBrake;        // CPad::GetHandBrake
 
     // Built-in cheat functions exported by libGTAVC.so v1.07
     GtAvcSymbolEntry healthCheat;            // HealthCheat(unsigned char)

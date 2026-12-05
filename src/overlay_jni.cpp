@@ -171,6 +171,52 @@ void JNICALL jniSelectWeapon(JNIEnv*, jclass, jint weaponId) {
     ModSelectWeapon(static_cast<int32_t>(weaponId));
 }
 
+void JNICALL jniSetVehicleSpeedEnabled(JNIEnv*, jclass, jboolean enabled) {
+    ModSetVehicleSpeedEnabled(enabled == JNI_TRUE);
+}
+
+void JNICALL jniSetVehicleSpeedMultiplier(JNIEnv*, jclass, jfloat multiplier) {
+    ModSetVehicleSpeedMultiplier(static_cast<float>(multiplier));
+}
+
+void JNICALL jniSetFlyingCarsEnabled(JNIEnv*, jclass, jboolean enabled) {
+    ModSetFlyingCarsEnabled(enabled == JNI_TRUE);
+}
+
+void JNICALL jniSetFlyingSpeedMultiplier(JNIEnv*, jclass, jfloat multiplier) {
+    ModSetFlyingSpeedMultiplier(static_cast<float>(multiplier));
+}
+
+void JNICALL jniSetNoVehicleScratch(JNIEnv*, jclass, jboolean enabled) {
+    ModSetNoVehicleScratch(enabled == JNI_TRUE);
+}
+
+void JNICALL jniSetPedModelId(JNIEnv*, jclass, jint modelId) {
+    ModSetPedModelId(static_cast<int32_t>(modelId));
+}
+
+void JNICALL jniSetSpecialCharacter(JNIEnv* env, jclass, jstring jModelName) {
+    if (!env || !jModelName) return;
+    if (env->ExceptionCheck()) return;
+    const char* chars = env->GetStringUTFChars(jModelName, nullptr);
+    if (chars) {
+        ModSetSpecialCharacter(chars);
+        env->ReleaseStringUTFChars(jModelName, chars);
+    }
+    clearException(env, "jniSetSpecialCharacter");
+}
+
+void JNICALL jniSetOutfit(JNIEnv* env, jclass, jstring jOutfitName) {
+    if (!env || !jOutfitName) return;
+    if (env->ExceptionCheck()) return;
+    const char* chars = env->GetStringUTFChars(jOutfitName, nullptr);
+    if (chars) {
+        ModSetOutfit(chars);
+        env->ReleaseStringUTFChars(jOutfitName, chars);
+    }
+    clearException(env, "jniSetOutfit");
+}
+
 void JNICALL jniLogStep(JNIEnv* env, jclass, jstring jMsg) {
     if (!env || !jMsg) return;
     if (env->ExceptionCheck()) return;
@@ -195,6 +241,14 @@ static const JNINativeMethod kNativeMethods[] = {
     {"nativePassMission", "()V", reinterpret_cast<void*>(jniPassMission)},
     {"nativeSetTimeScale", "(F)V", reinterpret_cast<void*>(jniSetTimeScale)},
     {"nativeSelectWeapon", "(I)V", reinterpret_cast<void*>(jniSelectWeapon)},
+    {"nativeSetVehicleSpeedEnabled", "(Z)V", reinterpret_cast<void*>(jniSetVehicleSpeedEnabled)},
+    {"nativeSetVehicleSpeedMultiplier", "(F)V", reinterpret_cast<void*>(jniSetVehicleSpeedMultiplier)},
+    {"nativeSetFlyingCarsEnabled", "(Z)V", reinterpret_cast<void*>(jniSetFlyingCarsEnabled)},
+    {"nativeSetFlyingSpeedMultiplier", "(F)V", reinterpret_cast<void*>(jniSetFlyingSpeedMultiplier)},
+    {"nativeSetNoVehicleScratch", "(Z)V", reinterpret_cast<void*>(jniSetNoVehicleScratch)},
+    {"nativeSetPedModelId", "(I)V", reinterpret_cast<void*>(jniSetPedModelId)},
+    {"nativeSetSpecialCharacter", "(Ljava/lang/String;)V", reinterpret_cast<void*>(jniSetSpecialCharacter)},
+    {"nativeSetOutfit", "(Ljava/lang/String;)V", reinterpret_cast<void*>(jniSetOutfit)},
     {"nativeLogStep", "(Ljava/lang/String;)V", reinterpret_cast<void*>(jniLogStep)},
 };
 

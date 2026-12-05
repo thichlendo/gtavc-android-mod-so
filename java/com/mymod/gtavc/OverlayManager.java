@@ -32,6 +32,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -53,6 +54,14 @@ public class OverlayManager {
     public static native void nativePassMission();
     public static native void nativeSetTimeScale(float scale);
     public static native void nativeSelectWeapon(int weaponId);
+    public static native void nativeSetVehicleSpeedEnabled(boolean enabled);
+    public static native void nativeSetVehicleSpeedMultiplier(float multiplier);
+    public static native void nativeSetFlyingCarsEnabled(boolean enabled);
+    public static native void nativeSetFlyingSpeedMultiplier(float multiplier);
+    public static native void nativeSetNoVehicleScratch(boolean enabled);
+    public static native void nativeSetPedModelId(int modelId);
+    public static native void nativeSetSpecialCharacter(String modelName);
+    public static native void nativeSetOutfit(String outfitName);
     public static native void nativeLogStep(String msg);
 
     private static void safeLog(String msg) {
@@ -601,6 +610,14 @@ public class OverlayManager {
         }
         body.addView(weatherRow);
 
+        // --- Section 3c: Tùy chỉnh Xe cộ (Tốc độ, Xe bay, Chống trầy xước) ---
+        body.addView(createSectionHeader("XE CỘ: TỐC ĐỘ, XE BAY & CHỐNG TRẦY"));
+        buildVehicleModsSection(body);
+
+        // --- Section 3d: Nhân vật & Trang phục ---
+        body.addView(createSectionHeader("NHÂN VẬT & TRANG PHỤC"));
+        buildCharacterAndOutfitSection(body);
+
         // --- Section 4: Gọi xe phân nhóm đầy đủ ID 130 - 236 ---
         body.addView(createSectionHeader("GỌI XE ĐẦY ĐỦ (ID 130 – 236)"));
         buildVehicleSpawner(body);
@@ -661,6 +678,329 @@ public class OverlayManager {
         bg.setCornerRadius(dp(8));
         btn.setBackground(bg);
         return btn;
+    }
+
+    private static class NamedSkinEntry {
+        final String label;
+        final String internalName;
+        final int modelId; // >= 0 for numeric Ped Model ID, -1 for special model name
+        NamedSkinEntry(String label, String internalName, int modelId) {
+            this.label = label;
+            this.internalName = internalName;
+            this.modelId = modelId;
+        }
+    }
+
+    // Verified GTA:VC v1.07 characters (special .rodata models + iconic numeric Ped IDs)
+    private static final NamedSkinEntry[] CHARACTER_ENTRIES = new NamedSkinEntry[] {
+        new NamedSkinEntry("Lance Vance", "igbuddy", -1),
+        new NamedSkinEntry("Ricardo Diaz", "igdiaz", -1),
+        new NamedSkinEntry("Ken Rosenberg", "igken", -1),
+        new NamedSkinEntry("Sonny Forelli", "igsonny", -1),
+        new NamedSkinEntry("Candy Suxxx", "igcandy", -1),
+        new NamedSkinEntry("Phil Cassidy", "igphil", -1),
+        new NamedSkinEntry("Mercedes Cortez", "igmerc", -1),
+        new NamedSkinEntry("Hilary King", "ighlary", -1),
+        new NamedSkinEntry("Jezz Torrent", "igjezz", -1),
+        new NamedSkinEntry("Dick Tanner", "igdick", -1),
+        new NamedSkinEntry("Cảnh sát (ID 1)", null, 1),
+        new NamedSkinEntry("Đặc nhiệm SWAT (ID 2)", null, 2),
+        new NamedSkinEntry("Đặc vụ FBI (ID 3)", null, 3),
+        new NamedSkinEntry("Quân đội (ID 4)", null, 4),
+        new NamedSkinEntry("Y tá cứu thương (ID 5)", null, 5),
+        new NamedSkinEntry("Lính cứu hỏa (ID 6)", null, 6),
+    };
+
+    // Verified Tommy Vercetti outfits extracted directly from libGTAVC.so v1.07 .rodata (0x32d6e4..0x32d734)
+    private static final NamedSkinEntry[] OUTFIT_ENTRIES = new NamedSkinEntry[] {
+        new NamedSkinEntry("Mặc định đường phố (Hawaii)", "player", -1),
+        new NamedSkinEntry("Tiệc tối Soiree (Vest tím)", "player2", -1),
+        new NamedSkinEntry("Thợ máy / Công nhân", "player3", -1),
+        new NamedSkinEntry("Câu lạc bộ Golf", "player4", -1),
+        new NamedSkinEntry("Áo hoa băng Cuba (Havana)", "player5", -1),
+        new NamedSkinEntry("Cảnh sát VCPD (Cop)", "player6", -1),
+        new NamedSkinEntry("Đời thường (Casual)", "player7", -1),
+        new NamedSkinEntry("Ông trùm (Mr. Vercetti)", "player8", -1),
+        new NamedSkinEntry("Đồ thể thao Đen", "player9", -1),
+        new NamedSkinEntry("Đồ thể thao Đỏ", "play10", -1),
+        new NamedSkinEntry("Đồ cướp nhà băng", "play11", -1),
+        new NamedSkinEntry("Áo thun Frankie (100%)", "play12", -1),
+    };
+
+    private void buildVehicleModsSection(LinearLayout parent) {
+        // 1. Vehicle Speed toggle + slider (0.5x - 5.0x) + Reset 1.0x
+        parent.addView(createSwitchRow("Bật chỉnh tốc độ xe", false,
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
+                        try {
+                            nativeSetVehicleSpeedEnabled(isChecked);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }));
+
+        parent.addView(createMultiplierSliderRow("Tốc độ xe", 1.0f, new MultiplierChangeListener() {
+            @Override
+            public void onChanged(float value) {
+                try {
+                    nativeSetVehicleSpeedMultiplier(value);
+                } catch (Throwable ignored) {
+                }
+            }
+        }));
+
+        // 2. Flying Cars toggle + Flying Speed slider (0.5x - 5.0x) + Reset 1.0x
+        parent.addView(createSwitchRow("Xe bay (Ô tô & Xe máy)", false,
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
+                        try {
+                            nativeSetFlyingCarsEnabled(isChecked);
+                            Toast.makeText(mActivity,
+                                    isChecked ? "Đã bật Xe bay! Tăng tốc + kéo lùi/phanh tay để cất cánh"
+                                              : "Đã tắt Xe bay",
+                                    Toast.LENGTH_SHORT).show();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }));
+
+        parent.addView(createMultiplierSliderRow("Tốc độ bay", 1.0f, new MultiplierChangeListener() {
+            @Override
+            public void onChanged(float value) {
+                try {
+                    nativeSetFlyingSpeedMultiplier(value);
+                } catch (Throwable ignored) {
+                }
+            }
+        }));
+
+        // 3. No Vehicle Scratch / No Dent toggle
+        parent.addView(createSwitchRow("Xe không bị trầy xước / móp méo", false,
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
+                        try {
+                            nativeSetNoVehicleScratch(isChecked);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }));
+    }
+
+    private interface MultiplierChangeListener {
+        void onChanged(float value);
+    }
+
+    private View createMultiplierSliderRow(
+            final String labelPrefix,
+            final float defaultValue,
+            final MultiplierChangeListener listener) {
+        LinearLayout box = new LinearLayout(mActivity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(8), dp(4), dp(8), dp(6));
+
+        LinearLayout topRow = new LinearLayout(mActivity);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final TextView valueLabel = new TextView(mActivity);
+        valueLabel.setText(String.format(Locale.US, "%s: %.1fx", labelPrefix, defaultValue));
+        valueLabel.setTextColor(0xFFFFD54F);
+        valueLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        valueLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        topRow.addView(valueLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final SeekBar seek = new SeekBar(mActivity);
+        seek.setMax(45); // 0..45 -> 0.5x..5.0x in 0.1x steps
+        final int defaultProgress = Math.max(0, Math.min(45, Math.round((defaultValue - 0.5f) * 10f)));
+        seek.setProgress(defaultProgress);
+
+        Button resetBtn = createStyledButton("Reset 1.0x", 0xFF455A64);
+        resetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        resetBtn.setPadding(dp(8), dp(3), dp(8), dp(3));
+        resetBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                seek.setProgress(defaultProgress);
+                valueLabel.setText(String.format(Locale.US, "%s: %.1fx", labelPrefix, defaultValue));
+                listener.onChanged(defaultValue);
+            }
+        });
+        topRow.addView(resetBtn);
+        box.addView(topRow);
+
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float val = 0.5f + (progress * 0.1f);
+                valueLabel.setText(String.format(Locale.US, "%s: %.1fx", labelPrefix, val));
+                if (fromUser) {
+                    listener.onChanged(val);
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                float val = 0.5f + (seekBar.getProgress() * 0.1f);
+                listener.onChanged(val);
+            }
+        });
+
+        LinearLayout.LayoutParams seekLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        seekLp.topMargin = dp(2);
+        box.addView(seek, seekLp);
+        return box;
+    }
+
+    private void buildCharacterAndOutfitSection(LinearLayout parent) {
+        // Restore default Tommy (ID 0) + Custom Ped Model ID input
+        LinearLayout topControls = new LinearLayout(mActivity);
+        topControls.setOrientation(LinearLayout.HORIZONTAL);
+        topControls.setGravity(Gravity.CENTER_VERTICAL);
+
+        Button resetTommyBtn = createStyledButton("Về Tommy (ID 0)", 0xFF00897B);
+        resetTommyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        resetTommyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    nativeSetPedModelId(0);
+                    Toast.makeText(mActivity, "Đã khôi phục Tommy Vercetti (ID 0)", Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        LinearLayout.LayoutParams tommyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tommyLp.rightMargin = dp(6);
+        topControls.addView(resetTommyBtn, tommyLp);
+
+        final EditText pedIdInput = new EditText(mActivity);
+        pedIdInput.setHint("Model ID (0-106)");
+        pedIdInput.setHintTextColor(0xFF9999AA);
+        pedIdInput.setTextColor(Color.WHITE);
+        pedIdInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        pedIdInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pedIdInput.setSingleLine(true);
+        GradientDrawable idBg = new GradientDrawable();
+        idBg.setColor(0xFF23263A);
+        idBg.setCornerRadius(dp(8));
+        pedIdInput.setBackground(idBg);
+        pedIdInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams idLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        idLp.rightMargin = dp(6);
+        topControls.addView(pedIdInput, idLp);
+
+        Button applyIdBtn = createStyledButton("Đổi ID", 0xFF8E24AA);
+        applyIdBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        applyIdBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    String txt = pedIdInput.getText().toString().trim();
+                    if (!txt.isEmpty()) {
+                        int modelId = Integer.parseInt(txt);
+                        nativeSetPedModelId(modelId);
+                        Toast.makeText(mActivity, "Đang đổi nhân vật ID " + modelId, Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        topControls.addView(applyIdBtn);
+        parent.addView(topControls);
+
+        // Two clean tabs: "Đổi hình dạng nhân vật" vs "Đổi trang phục Tommy"
+        final LinearLayout skinListContainer = new LinearLayout(mActivity);
+        skinListContainer.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout tabRow = new LinearLayout(mActivity);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tabRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tabRowLp.topMargin = dp(6);
+        tabRowLp.bottomMargin = dp(4);
+        tabRow.setLayoutParams(tabRowLp);
+
+        Button charTabBtn = createStyledButton("Hình dạng nhân vật (16)", 0xFF6A1B9A);
+        charTabBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        charTabBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                populateSkinList(skinListContainer, CHARACTER_ENTRIES, false);
+            }
+        });
+        LinearLayout.LayoutParams tabLp1 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tabLp1.rightMargin = dp(6);
+        tabRow.addView(charTabBtn, tabLp1);
+
+        Button outfitTabBtn = createStyledButton("Trang phục Tommy (12)", 0xFF00695C);
+        outfitTabBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        outfitTabBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                populateSkinList(skinListContainer, OUTFIT_ENTRIES, true);
+            }
+        });
+        LinearLayout.LayoutParams tabLp2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tabRow.addView(outfitTabBtn, tabLp2);
+
+        parent.addView(tabRow);
+        parent.addView(skinListContainer);
+
+        // Show Tommy's outfits by default (user can tap the other tab to switch immediately)
+        populateSkinList(skinListContainer, OUTFIT_ENTRIES, true);
+    }
+
+    private void populateSkinList(LinearLayout container, NamedSkinEntry[] entries, final boolean isOutfit) {
+        container.removeAllViews();
+        int btnColor = isOutfit ? 0xFF1E3A3A : 0xFF332645;
+        for (int i = 0; i < entries.length; i += 2) {
+            LinearLayout row = new LinearLayout(mActivity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int j = 0; j < 2; ++j) {
+                if (i + j >= entries.length) break;
+                final NamedSkinEntry entry = entries[i + j];
+                Button btn = createStyledButton(entry.label, btnColor);
+                btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                btn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        try {
+                            if (isOutfit) {
+                                nativeSetOutfit(entry.internalName);
+                                Toast.makeText(mActivity, "Đổi trang phục: " + entry.label,
+                                        Toast.LENGTH_SHORT).show();
+                            } else if (entry.modelId >= 0) {
+                                nativeSetPedModelId(entry.modelId);
+                                Toast.makeText(mActivity, "Đổi nhân vật: " + entry.label,
+                                        Toast.LENGTH_SHORT).show();
+                            } else {
+                                nativeSetSpecialCharacter(entry.internalName);
+                                Toast.makeText(mActivity, "Đổi nhân vật: " + entry.label,
+                                        Toast.LENGTH_SHORT).show();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+                row.addView(btn, lp);
+            }
+            container.addView(row);
+        }
     }
 
     private static class VehicleEntry {

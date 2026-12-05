@@ -38,15 +38,25 @@ using FnFindPlayerVehicle2 = void* (*)(int32_t playerId, bool includeRemote);
 using FnPedGiveWeapon = int32_t (*)(void* ped, int32_t weaponType, uint32_t ammo, bool likeUnused);
 using FnPedSetAmmo = void (*)(void* ped, int32_t weaponType, uint32_t ammo);
 using FnPedSetCurrentWeapon = void (*)(void* ped, int32_t weaponType);
+using FnPedAddWeaponModel = void (*)(void* ped, int32_t modelId);
+using FnPedRemoveWeaponModel = void (*)(void* ped, int32_t modelId);
+using FnPedSetModelIndex = void (*)(void* ped, uint32_t modelId);
+using FnPedDeleteRwObject = void (*)(void* ped);
+using FnPedUndress = void (*)(void* ped, const char* modelName);
+using FnPedDress = void (*)(void* ped);
 using FnGetWeaponInfo = void* (*)(int32_t weaponType);
 using FnRequestModel = void (*)(int32_t modelId, int32_t flags);
 using FnLoadAllRequestedModels = void (*)(bool priorityOnly);
 using FnSetModelIsDeletable = void (*)(int32_t modelId);
+using FnDirectoryFindItem = bool (*)(void* dir, const char* name, uint32_t* outOffset, uint32_t* outSize);
 using FnVehicleCheat = void (*)(int32_t modelId);
 using FnHealthCheat = void (*)(uint8_t showHelp);
 using FnWantedSetLevel = void (*)(void* wanted, int32_t level);
 using FnVehicleFix = void (*)(void* veh);
+using FnDamageResetStatus = void (*)(void* dmgMgr);
 using FnForceWeatherNow = void (*)(int16_t weatherType);
+using FnPadGetPad = void* (*)(int32_t padNumber);
+using FnPadGetAxis = int16_t (*)(void* pad);
 
 // Original trampoline pointers
 FnVoid0 g_origGameProcess = nullptr;
@@ -78,6 +88,16 @@ std::atomic<bool> g_hasPendingTimeScale{false};
 std::atomic<float> g_pendingTimeScale{1.0f};
 bool g_godModeWasActive = false;
 
+// New v1.07 continuous vehicle feature state
+std::atomic<bool> g_vehicleSpeedEnabled{false};
+std::atomic<float> g_vehicleSpeedMultiplier{1.0f};
+std::atomic<bool> g_flyingCarsEnabled{false};
+std::atomic<float> g_flyingSpeedMultiplier{1.0f};
+std::atomic<bool> g_noVehicleScratch{false};
+bool g_flyingWasActive = false;
+bool g_noScratchWasActive = false;
+void* g_lastScratchProtectedVeh = nullptr;
+
 enum class ActionType {
     AddMoney,
     GiveAllWeapons,
@@ -87,11 +107,15 @@ enum class ActionType {
     SetWeather,
     PassMission,
     SelectWeapon,
+    SetPedModelId,
+    SetSpecialCharacter,
+    SetOutfit,
 };
 
 struct QueuedAction {
     ActionType type;
     int32_t param = 0;
+    std::string textParam;
 };
 
 std::mutex g_queueMutex;
@@ -144,7 +168,13 @@ bool isValidPtr(const void* ptr, size_t size = 4, size_t align = 4) {
 
 void enqueueAction(ActionType type, int32_t param = 0) {
     std::lock_guard<std::mutex> lock(g_queueMutex);
-    g_actionQueue.push_back({type, param});
+    g_actionQueue.push_back({type, param, {}});
+}
+
+void enqueueTextAction(ActionType type, const char* text) {
+    if (!text || text[0] == '\0') return;
+    std::lock_guard<std::mutex> lock(g_queueMutex);
+    g_actionQueue.push_back({type, 0, std::string(text)});
 }
 
 // --- Subtitle Cleaning & Read-Only Decoding ---
@@ -752,17 +782,663 @@ void executePassMission() {
     MyModLogStep("CHEAT_EXEC", "PassMission OK -> cleared OnAMissionFlag at ScriptSpace+0x%x", flagOffset);
 }
 
+// --- New v1.07 Features: Safe Ped Model / Outfit Switching ---
+
+struct SavedWeaponState {
+    int32_t slot = 0;
+    int32_t weaponType = 0;
+    uint32_t clipAmmo = 0;
+    uint32_t totalAmmo = 0;
+};
+
+bool isValidSpecialModelName(const char* name) {
+    if (!name || name[0] == '\0') return false;
+    // "player" is always valid as Tommy's base model
+    if (std::strcmp(name, "player") == 0) return true;
+    if (!g_symbols.extraObjectsDir.address || !g_symbols.directoryFindItem.address) {
+        return true; // Fallback when directory lookup symbol is unavailable
+    }
+    if (!isValidPtr(g_symbols.extraObjectsDir.address, 4, 4)) return true;
+    void* dirPtr = *reinterpret_cast<void**>(g_symbols.extraObjectsDir.address);
+    if (!isValidPtr(dirPtr, 16, 4)) return true;
+
+    uint32_t dummyOff = 0;
+    uint32_t dummySz = 0;
+    auto findItem = reinterpret_cast<FnDirectoryFindItem>(g_symbols.directoryFindItem.address);
+    return findItem(dirPtr, name, &dummyOff, &dummySz);
+}
+
+bool isValidPedModelId(int32_t modelId) {
+    if (modelId < 0 || static_cast<size_t>(modelId) >= GtAvcOffsets::kMaxModelInfoCount) {
+        return false;
+    }
+    // Skip known unusable slots skipped by GTA:VC's own ChangePlayerCheat()
+    if (modelId == 28 || (modelId >= 109 && modelId <= 112)) {
+        return false;
+    }
+    if (!g_symbols.modelInfoPtrs.address || !isValidPtr(g_symbols.modelInfoPtrs.address, 4, 4)) {
+        return (modelId >= 0 && modelId <= 106);
+    }
+
+    auto** table = reinterpret_cast<void**>(g_symbols.modelInfoPtrs.address);
+    if (!isValidPtr(&table[0], 4, 4) || !isValidPtr(&table[modelId], 4, 4)) {
+        return false;
+    }
+    void* playerMi = table[0];
+    void* targetMi = table[modelId];
+    if (!isValidPtr(playerMi, 0x6C, 4) || !isValidPtr(targetMi, 0x6C, 4)) {
+        return false;
+    }
+
+    // Cross-check both CBaseModelInfo::m_type (+0x38) and CPedModelInfo vtable against slot 0 (Tommy)
+    uint8_t playerType = reinterpret_cast<const uint8_t*>(playerMi)[GtAvcOffsets::kModelInfoType];
+    uint8_t targetType = reinterpret_cast<const uint8_t*>(targetMi)[GtAvcOffsets::kModelInfoType];
+    void* playerVt = *reinterpret_cast<void**>(playerMi);
+    void* targetVt = *reinterpret_cast<void**>(targetMi);
+    return (targetType == playerType) && (targetVt == playerVt);
+}
+
+void saveAndDetachCurrentWeapon(void* ped, SavedWeaponState& out) {
+    out = {};
+    auto* pedBytes = reinterpret_cast<uint8_t*>(ped);
+    int8_t curSlot = *reinterpret_cast<int8_t*>(pedBytes + GtAvcOffsets::kPedCurrentWeapon);
+    if (curSlot >= 0 && curSlot < static_cast<int8_t>(GtAvcOffsets::kPedWeaponSlotCount)) {
+        uint8_t* w = pedBytes + GtAvcOffsets::kPedWeaponsArray +
+                     static_cast<size_t>(curSlot) * GtAvcOffsets::kWeaponStructSize;
+        out.slot = curSlot;
+        out.weaponType = *reinterpret_cast<int32_t*>(w + GtAvcOffsets::kWeaponType);
+        out.clipAmmo = *reinterpret_cast<uint32_t*>(w + GtAvcOffsets::kWeaponAmmoInClip);
+        out.totalAmmo = *reinterpret_cast<uint32_t*>(w + GtAvcOffsets::kWeaponTotalAmmo);
+    }
+    // Cleanly destroy m_pWeaponModel (+0x1F0) & m_pMinigunBarrel (+0x71C) before replacing RpClump
+    if (g_symbols.pedRemoveWeaponModel.address) {
+        reinterpret_cast<FnPedRemoveWeaponModel>(g_symbols.pedRemoveWeaponModel.address)(ped, -1);
+    }
+}
+
+void restoreSavedWeapon(void* ped, const SavedWeaponState& saved) {
+    if (saved.weaponType <= 0 || saved.weaponType > 36) return;
+    if (!g_symbols.pedSetCurrentWeapon.address) return;
+
+    std::vector<int32_t> models;
+    preloadWeaponModels(&saved.weaponType, 1, models);
+
+    reinterpret_cast<FnPedSetCurrentWeapon>(g_symbols.pedSetCurrentWeapon.address)(ped, saved.weaponType);
+
+    auto* pedBytes = reinterpret_cast<uint8_t*>(ped);
+    if (saved.slot >= 0 && saved.slot < static_cast<int32_t>(GtAvcOffsets::kPedWeaponSlotCount)) {
+        uint8_t* w = pedBytes + GtAvcOffsets::kPedWeaponsArray +
+                     static_cast<size_t>(saved.slot) * GtAvcOffsets::kWeaponStructSize;
+        if (*reinterpret_cast<int32_t*>(w + GtAvcOffsets::kWeaponType) == saved.weaponType) {
+            *reinterpret_cast<uint32_t*>(w + GtAvcOffsets::kWeaponAmmoInClip) = saved.clipAmmo;
+            *reinterpret_cast<uint32_t*>(w + GtAvcOffsets::kWeaponTotalAmmo) = saved.totalAmmo;
+        }
+    }
+
+    releaseWeaponModels(models);
+}
+
+void executeChangeSpecialSkin(const char* skinName, bool isOutfit) {
+    if (!skinName || skinName[0] == '\0') return;
+    void* ped = safeFindPlayerPed();
+    if (!ped) {
+        MyModLogStep("CHEAT_EXEC", "%s(%s) skipped: ped=null", isOutfit ? "SetOutfit" : "SetSpecialChar", skinName);
+        return;
+    }
+
+    auto* pedBytes = reinterpret_cast<uint8_t*>(ped);
+    uint8_t inVehicle = pedBytes[GtAvcOffsets::kPedInVehicle];
+    uint32_t pedState = *reinterpret_cast<uint32_t*>(pedBytes + GtAvcOffsets::kPedState);
+    if (inVehicle != 0 || pedState == 0x38u) {
+        OverlayNotifySubtitle(isOutfit ? "Hãy xuống xe trước khi đổi trang phục!"
+                                       : "Hãy xuống xe trước khi đổi hình dạng nhân vật!", 3500);
+        MyModLogStep("CHEAT_EXEC", "%s(%s) skipped: player in vehicle (inVeh=%u state=0x%x)",
+                     isOutfit ? "SetOutfit" : "SetSpecialChar", skinName, inVehicle, pedState);
+        return;
+    }
+
+    if (!g_symbols.pedUndress.address || !g_symbols.pedDress.address || !g_symbols.loadAllRequestedModels.address) {
+        OverlayNotifySubtitle("Không tìm thấy hàm Undress/Dress trên phiên bản game này.", 3500);
+        MyModLogStep("CHEAT_EXEC", "%s(%s) failed: Undress/Dress/LoadAllRequestedModels missing",
+                     isOutfit ? "SetOutfit" : "SetSpecialChar", skinName);
+        return;
+    }
+
+    if (!isValidSpecialModelName(skinName)) {
+        std::string msg = std::string("Không tìm thấy dữ liệu '") + skinName + "' trong tệp game.";
+        OverlayNotifySubtitle(msg.c_str(), 3500);
+        MyModLogStep("CHEAT_EXEC", "%s(%s) skipped: not found in CStreaming::ms_pExtraObjectsDir",
+                     isOutfit ? "SetOutfit" : "SetSpecialChar", skinName);
+        return;
+    }
+
+    SavedWeaponState savedWep;
+    saveAndDetachCurrentWeapon(ped, savedWep);
+
+    uint32_t savedAnimGroup = *reinterpret_cast<uint32_t*>(pedBytes + GtAvcOffsets::kPedAnimGroup);
+    int16_t prevModelIdx = *reinterpret_cast<int16_t*>(pedBytes + GtAvcOffsets::kEntityModelIndex);
+
+    // Verified v1.07 sequence (ChangePlayerModel): Undress(name) -> LoadAllRequestedModels(false) -> Dress()
+    // Undress always loads into slot 0 for CPlayerPed; ensure m_nModelIndex == 0 before Dress() so
+    // Dress() invokes SetModelIndex(0) even if player was previously switched to a numeric NPC model ID!
+    reinterpret_cast<FnPedUndress>(g_symbols.pedUndress.address)(ped, skinName);
+    reinterpret_cast<FnLoadAllRequestedModels>(g_symbols.loadAllRequestedModels.address)(false);
+    *reinterpret_cast<int16_t*>(pedBytes + GtAvcOffsets::kEntityModelIndex) = 0;
+    reinterpret_cast<FnPedDress>(g_symbols.pedDress.address)(ped);
+
+    *reinterpret_cast<uint32_t*>(pedBytes + GtAvcOffsets::kPedAnimGroup) = savedAnimGroup;
+    restoreSavedWeapon(ped, savedWep);
+
+    MyModLogStep("CHEAT_EXEC", "%s('%s') OK (prevModel=%d -> slot 0, restoredWep=%d)",
+                 isOutfit ? "SetOutfit" : "SetSpecialChar", skinName, prevModelIdx, savedWep.weaponType);
+}
+
+void executeSetPedModelId(int32_t modelId) {
+    // ID 0 = restore default Tommy Vercetti ("player") via safe Undress/Dress so even special skins reset cleanly
+    if (modelId == 0) {
+        executeChangeSpecialSkin("player", false);
+        return;
+    }
+
+    void* ped = safeFindPlayerPed();
+    if (!ped) {
+        MyModLogStep("CHEAT_EXEC", "SetPedModelId(%d) skipped: ped=null", modelId);
+        return;
+    }
+
+    auto* pedBytes = reinterpret_cast<uint8_t*>(ped);
+    uint8_t inVehicle = pedBytes[GtAvcOffsets::kPedInVehicle];
+    uint32_t pedState = *reinterpret_cast<uint32_t*>(pedBytes + GtAvcOffsets::kPedState);
+    if (inVehicle != 0 || pedState == 0x38u) {
+        OverlayNotifySubtitle("Hãy xuống xe trước khi đổi hình dạng nhân vật!", 3500);
+        MyModLogStep("CHEAT_EXEC", "SetPedModelId(%d) skipped: player in vehicle", modelId);
+        return;
+    }
+
+    if (!isValidPedModelId(modelId)) {
+        std::string msg = "Model ID " + std::to_string(modelId) + " không phải nhân vật (Ped) hợp lệ!";
+        OverlayNotifySubtitle(msg.c_str(), 3500);
+        MyModLogStep("CHEAT_EXEC", "SetPedModelId(%d) rejected: invalid/non-ped modelId", modelId);
+        return;
+    }
+
+    if (!g_symbols.requestModel.address || !g_symbols.loadAllRequestedModels.address ||
+        !g_symbols.pedSetModelIndex.address) {
+        OverlayNotifySubtitle("Thiếu symbol SetModelIndex/Streaming trên phiên bản game này.", 3500);
+        MyModLogStep("CHEAT_EXEC", "SetPedModelId(%d) failed: missing symbols", modelId);
+        return;
+    }
+
+    SavedWeaponState savedWep;
+    saveAndDetachCurrentWeapon(ped, savedWep);
+
+    uint32_t savedAnimGroup = *reinterpret_cast<uint32_t*>(pedBytes + GtAvcOffsets::kPedAnimGroup);
+
+    // Verified v1.07 sequence from ChangePlayerCheat():
+    // 1. DeleteRwObject() via CPed::DeleteRwObject or vtable[+0x1C]
+    if (g_symbols.pedDeleteRwObject.address) {
+        reinterpret_cast<FnPedDeleteRwObject>(g_symbols.pedDeleteRwObject.address)(ped);
+    } else {
+        auto** vtbl = *reinterpret_cast<void***>(ped);
+        if (isValidPtr(vtbl, 0x24, 4) && vtbl[7]) {
+            reinterpret_cast<FnPedDeleteRwObject>(vtbl[7])(ped);
+        }
+    }
+
+    // 2. RequestModel(modelId, 5) -> LoadAllRequestedModels(false)
+    reinterpret_cast<FnRequestModel>(g_symbols.requestModel.address)(modelId, 5);
+    reinterpret_cast<FnLoadAllRequestedModels>(g_symbols.loadAllRequestedModels.address)(false);
+
+    // 3. Reset m_nModelIndex (+0x60) to -1 (0xFFFF) before CPed::SetModelIndex(modelId)
+    *reinterpret_cast<uint16_t*>(pedBytes + GtAvcOffsets::kEntityModelIndex) = 0xFFFFu;
+    reinterpret_cast<FnPedSetModelIndex>(g_symbols.pedSetModelIndex.address)(ped, static_cast<uint32_t>(modelId));
+
+    // 4. Restore player animation group & mark ped model deletable when streamed out
+    *reinterpret_cast<uint32_t*>(pedBytes + GtAvcOffsets::kPedAnimGroup) = savedAnimGroup;
+    if (g_symbols.setModelIsDeletable.address) {
+        reinterpret_cast<FnSetModelIsDeletable>(g_symbols.setModelIsDeletable.address)(modelId);
+    }
+
+    // 5. Re-attach saved weapon cleanly
+    restoreSavedWeapon(ped, savedWep);
+
+    MyModLogStep("CHEAT_EXEC", "SetPedModelId(%d) OK (animGroup=%u, restoredWep=%d)",
+                 modelId, savedAnimGroup, savedWep.weaponType);
+}
+
+// --- New v1.07 Features: Vehicle Speed, Flying Cars & No Vehicle Scratch ---
+
+float readSafeTimeStep() {
+    if (g_symbols.ms_fTimeStep.address && isValidPtr(g_symbols.ms_fTimeStep.address, 4, 4)) {
+        float dt = *reinterpret_cast<const float*>(g_symbols.ms_fTimeStep.address);
+        if (std::isfinite(dt) && dt > 0.05f && dt < 3.0f) {
+            return dt;
+        }
+    }
+    return 1.0f;
+}
+
+bool readFiniteVector(const uint8_t* base, uintptr_t offset, float& x, float& y, float& z) {
+    const auto* v = reinterpret_cast<const float*>(base + offset);
+    x = v[0];
+    y = v[1];
+    z = v[2];
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+}
+
+void writeClampedSpeed(uint8_t* vehBytes, float vx, float vy, float vz, float maxAbsSpeed) {
+    if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) return;
+    float magSq = vx * vx + vy * vy + vz * vz;
+    if (magSq > maxAbsSpeed * maxAbsSpeed && magSq > 1e-6f) {
+        float scale = maxAbsSpeed / std::sqrt(magSq);
+        vx *= scale;
+        vy *= scale;
+        vz *= scale;
+    }
+    auto* speed = reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kPhysicalMoveSpeed);
+    speed[0] = vx;
+    speed[1] = vy;
+    speed[2] = vz;
+}
+
+void applyVehicleSpeedMod(void* veh) {
+    if (!g_vehicleSpeedEnabled.load(std::memory_order_relaxed)) return;
+    float mult = g_vehicleSpeedMultiplier.load(std::memory_order_relaxed);
+    if (!std::isfinite(mult) || std::fabs(mult - 1.0f) < 0.02f) return;
+    if (!veh || !isValidPtr(veh, 0x2B0, 4)) return;
+
+    auto* vehBytes = reinterpret_cast<uint8_t*>(veh);
+    uint32_t vehClass = *reinterpret_cast<uint32_t*>(vehBytes + GtAvcOffsets::kVehicleClass);
+    // Apply to Automobiles (0), Boats (1), and Bikes (5)
+    if (vehClass != 0 && vehClass != 1 && vehClass != 5) return;
+
+    // For automobiles, require wheel contact when road speed boost is running (flying has its own slider)
+    if (vehClass == 0) {
+        if (!isValidPtr(veh, 0x5D0, 4)) return;
+        uint8_t contactWheels = vehBytes[GtAvcOffsets::kAutoNumContactWheels];
+        if (contactWheels == 0) return;
+    }
+
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+    if (!readFiniteVector(vehBytes, GtAvcOffsets::kPhysicalMoveSpeed, vx, vy, vz)) return;
+    if (!readFiniteVector(vehBytes, GtAvcOffsets::kEntityForward, fx, fy, fz)) return;
+
+    float fwdLen = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if (fwdLen < 0.1f) return;
+    fx /= fwdLen;
+    fy /= fwdLen;
+    fz /= fwdLen;
+
+    float gasPedal = *reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kVehicleGasPedal);
+    float brakePedal = *reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kVehicleBrakePedal);
+    bool handbrake = (vehBytes[GtAvcOffsets::kVehicleFlags1FD] & GtAvcOffsets::kVehicleHandbrakeBit) != 0;
+    if (!std::isfinite(gasPedal) || !std::isfinite(brakePedal)) return;
+
+    // Read base handling parameters read-only (NEVER mutate shared tHandlingData!)
+    float baseMaxVel = 0.90f;
+    float baseAccel = 0.011f;
+    void* handling = *reinterpret_cast<void**>(vehBytes + GtAvcOffsets::kVehicleHandlingData);
+    if (isValidPtr(handling, 0xD4, 4)) {
+        auto* hBytes = reinterpret_cast<const uint8_t*>(handling);
+        float hMax = *reinterpret_cast<const float*>(hBytes + GtAvcOffsets::kHandlingMaxVelocity);
+        float hAcc = *reinterpret_cast<const float*>(hBytes + GtAvcOffsets::kHandlingEngineAccel);
+        if (std::isfinite(hMax) && hMax > 0.15f && hMax < 3.0f) baseMaxVel = hMax;
+        if (std::isfinite(hAcc) && hAcc > 0.001f && hAcc < 0.2f) baseAccel = hAcc;
+    }
+
+    float dt = readSafeTimeStep();
+    float fwdSpeed = vx * fx + vy * fy + vz * fz;
+
+    if (mult > 1.0f) {
+        if (gasPedal > 0.05f && brakePedal < 0.15f && !handbrake) {
+            float targetMax = std::min(baseMaxVel * mult, 3.0f);
+            if (fwdSpeed >= -0.05f && fwdSpeed < targetMax) {
+                float boost = std::max(baseAccel, 0.008f) * (mult - 1.0f) * gasPedal * dt * 1.45f;
+                if (fwdSpeed + boost > targetMax) {
+                    boost = targetMax - fwdSpeed;
+                }
+                if (boost > 0.0f) {
+                    vx += fx * boost;
+                    vy += fy * boost;
+                    // Keep Z velocity tame on road so car stays planted instead of launching unintentionally
+                    if (std::fabs(fz) < 0.35f) {
+                        vz += fz * boost * 0.5f;
+                    }
+                    writeClampedSpeed(vehBytes, vx, vy, vz, 3.2f);
+                }
+            }
+        } else if (gasPedal < -0.05f && !handbrake && fwdSpeed <= 0.05f) {
+            float revTarget = std::min(0.35f * mult, 1.0f);
+            if (-fwdSpeed < revTarget) {
+                float revBoost = std::max(baseAccel, 0.007f) * (mult - 1.0f) * (-gasPedal) * dt * 0.9f;
+                vx -= fx * revBoost;
+                vy -= fy * revBoost;
+                writeClampedSpeed(vehBytes, vx, vy, vz, 3.2f);
+            }
+        }
+    } else {
+        // Speed limiter (< 1.0x)
+        float maxAllowed = std::max(baseMaxVel * mult, 0.15f);
+        float absFwd = std::fabs(fwdSpeed);
+        if (absFwd > maxAllowed) {
+            float excess = absFwd - maxAllowed;
+            float damp = std::min(excess, 0.08f * dt);
+            float sign = (fwdSpeed >= 0.0f) ? 1.0f : -1.0f;
+            vx -= fx * sign * damp;
+            vy -= fy * sign * damp;
+            writeClampedSpeed(vehBytes, vx, vy, vz, 3.2f);
+        }
+    }
+}
+
+void applyFlyingCarsMod(void* veh) {
+    bool enabled = g_flyingCarsEnabled.load(std::memory_order_relaxed);
+    bool needDisable = (!enabled && g_flyingWasActive);
+
+    // Sync GTA:VC v1.07 native CVehicle::bAllDodosCheat (COMEFLYWITHME) flag
+    if (g_symbols.vehicleAllDodosCheat.address && isValidPtr(g_symbols.vehicleAllDodosCheat.address, 1, 1)) {
+        auto* dodoFlag = reinterpret_cast<uint8_t*>(g_symbols.vehicleAllDodosCheat.address);
+        if (enabled) {
+            *dodoFlag = 1;
+            g_flyingWasActive = true;
+        } else if (needDisable) {
+            *dodoFlag = 0;
+            g_flyingWasActive = false;
+        }
+    } else if (enabled) {
+        g_flyingWasActive = true;
+    } else if (needDisable) {
+        g_flyingWasActive = false;
+    }
+
+    if (!enabled || !veh || !isValidPtr(veh, 0x2B0, 4)) return;
+
+    auto* vehBytes = reinterpret_cast<uint8_t*>(veh);
+    uint32_t vehClass = *reinterpret_cast<uint32_t*>(vehBytes + GtAvcOffsets::kVehicleClass);
+    if (vehClass != 0 && vehClass != 5) return; // Automobiles & Bikes
+    if (vehClass == 0 && !isValidPtr(veh, 0x5D0, 4)) return;
+    if (vehClass == 5 && !isValidPtr(veh, 0x490, 4)) return;
+
+    float flyMult = g_flyingSpeedMultiplier.load(std::memory_order_relaxed);
+    if (!std::isfinite(flyMult)) flyMult = 1.0f;
+    flyMult = std::clamp(flyMult, 0.5f, 5.0f);
+
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (!readFiniteVector(vehBytes, GtAvcOffsets::kPhysicalMoveSpeed, vx, vy, vz)) return;
+    if (!readFiniteVector(vehBytes, GtAvcOffsets::kEntityForward, fx, fy, fz)) return;
+    if (!readFiniteVector(vehBytes, GtAvcOffsets::kEntityPos, px, py, pz)) return;
+    (void)px;
+    (void)py;
+
+    float fwdLen = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if (fwdLen < 0.1f) return;
+    fx /= fwdLen;
+    fy /= fwdLen;
+    fz /= fwdLen;
+
+    // Read driver controls via CPad::GetPad(0) if available, with fallback to CVehicle pedal fields
+    float accel = 0.0f;
+    float brake = 0.0f;
+    float steerLR = 0.0f;
+    float steerUD = 0.0f;
+    bool handbrake = (vehBytes[GtAvcOffsets::kVehicleFlags1FD] & GtAvcOffsets::kVehicleHandbrakeBit) != 0;
+
+    void* pad = nullptr;
+    if (g_symbols.padGetPad.address) {
+        pad = reinterpret_cast<FnPadGetPad>(g_symbols.padGetPad.address)(0);
+    }
+    if (isValidPtr(pad, 0x100, 4) && g_symbols.padGetAccelerate.address && g_symbols.padGetBrake.address) {
+        accel = std::clamp(reinterpret_cast<FnPadGetAxis>(g_symbols.padGetAccelerate.address)(pad) / 255.0f, 0.0f, 1.0f);
+        brake = std::clamp(reinterpret_cast<FnPadGetAxis>(g_symbols.padGetBrake.address)(pad) / 255.0f, 0.0f, 1.0f);
+        if (g_symbols.padGetSteeringLR.address) {
+            steerLR = std::clamp(reinterpret_cast<FnPadGetAxis>(g_symbols.padGetSteeringLR.address)(pad) / 128.0f, -1.0f, 1.0f);
+        }
+        if (g_symbols.padGetSteeringUD.address) {
+            steerUD = std::clamp(reinterpret_cast<FnPadGetAxis>(g_symbols.padGetSteeringUD.address)(pad) / 128.0f, -1.0f, 1.0f);
+        }
+        if (g_symbols.padGetHandBrake.address) {
+            handbrake = handbrake || (reinterpret_cast<FnPadGetAxis>(g_symbols.padGetHandBrake.address)(pad) != 0);
+        }
+    } else {
+        float g = *reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kVehicleGasPedal);
+        float b = *reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kVehicleBrakePedal);
+        float s = *reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kVehicleSteerInput);
+        if (std::isfinite(g) && g > 0.0f) accel = std::clamp(g, 0.0f, 1.0f);
+        if (std::isfinite(b) && b > 0.0f) brake = std::clamp(b, 0.0f, 1.0f);
+        if (std::isfinite(s)) steerLR = std::clamp(s, -1.0f, 1.0f);
+        if (vehClass == 5) {
+            float lean = *reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kBikeLeanInput);
+            if (std::isfinite(lean)) steerUD = std::clamp(lean, -1.0f, 1.0f);
+        }
+    }
+
+    float dt = readSafeTimeStep();
+    float fwdSpeed = vx * fx + vy * fy + vz * fz;
+    float totalSpeed = std::sqrt(vx * vx + vy * vy + vz * vz);
+    float targetAirSpeed = std::clamp(0.70f * flyMult, 0.30f, 3.0f);
+
+    if (vehClass == 0) {
+        // CAutomobile: native bAllDodosCheat handles aerodynamic pitch/roll; we provide takeoff lift
+        // and independent flying speed control via flyingSpeedMultiplier!
+        uint8_t contactWheels = vehBytes[GtAvcOffsets::kAutoNumContactWheels];
+        bool airborne = (contactWheels == 0);
+
+        if (!airborne && accel > 0.15f && fwdSpeed > 0.22f && (handbrake || steerUD > 0.20f || fwdSpeed > 0.38f)) {
+            // Smooth assisted takeoff lift
+            vz += 0.011f * std::min(flyMult, 2.5f) * dt;
+        }
+
+        if (airborne) {
+            // Counteract gravity gently so flight is controllable across all flyMult values (0.5x..5.0x)
+            vz += 0.0068f * dt;
+            if (handbrake || steerUD > 0.15f) {
+                vz += 0.009f * std::min(flyMult, 3.0f) * dt;
+            } else if (steerUD < -0.20f) {
+                vz -= 0.008f * dt;
+            }
+
+            if (accel > 0.05f && fwdSpeed < targetAirSpeed) {
+                float thrust = 0.014f * flyMult * accel * dt;
+                if (fwdSpeed + thrust > targetAirSpeed) {
+                    thrust = targetAirSpeed - fwdSpeed;
+                }
+                if (thrust > 0.0f) {
+                    vx += fx * thrust;
+                    vy += fy * thrust;
+                    vz += fz * thrust;
+                }
+            } else if (brake > 0.10f) {
+                float damp = std::max(0.85f, 1.0f - 0.04f * brake * dt);
+                vx *= damp;
+                vy *= damp;
+                vz *= damp;
+            } else if (flyMult < 1.0f && totalSpeed > targetAirSpeed) {
+                float damp = std::max(0.92f, 1.0f - 0.04f * dt);
+                vx *= damp;
+                vy *= damp;
+            }
+        }
+    } else if (vehClass == 5) {
+        // CBike: GTA:VC does not run FlyingControl on bikes, so provide full 3D lift, thrust & attitude control
+        bool takeoff = (accel > 0.15f && fwdSpeed > 0.20f);
+        bool airborne = (std::fabs(vz) > 0.04f || fz > 0.08f || (accel > 0.15f && fwdSpeed > 0.28f));
+
+        if (takeoff && (handbrake || steerUD > 0.15f || fwdSpeed > 0.30f)) {
+            vz += 0.014f * std::min(flyMult, 2.5f) * dt;
+        }
+
+        if (airborne) {
+            // Exact GTA:VC gravity compensation (0.008f verified in CVehicle::FlyingControl at 0x2461fc)
+            vz += 0.0080f * dt;
+            if (handbrake || steerUD > 0.15f) {
+                vz += 0.011f * std::min(flyMult, 3.0f) * dt;
+            } else if (steerUD < -0.15f) {
+                vz -= 0.010f * dt;
+            }
+
+            if (accel > 0.05f && fwdSpeed < targetAirSpeed) {
+                float thrust = 0.014f * flyMult * accel * dt;
+                if (fwdSpeed + thrust > targetAirSpeed) {
+                    thrust = targetAirSpeed - fwdSpeed;
+                }
+                if (thrust > 0.0f) {
+                    vx += fx * thrust;
+                    vy += fy * thrust;
+                    vz += fz * thrust;
+                }
+            } else if (brake > 0.10f) {
+                float damp = std::max(0.85f, 1.0f - 0.045f * brake * dt);
+                vx *= damp;
+                vy *= damp;
+                vz *= damp;
+            }
+
+            // Smooth yaw steering and gentle attitude stabilization so bike stays upright in air
+            float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+            if (readFiniteVector(vehBytes, GtAvcOffsets::kPhysicalTurnSpeed, tx, ty, tz)) {
+                tx *= 0.90f;
+                ty *= 0.90f;
+                tz = tz * 0.90f - steerLR * 0.012f * dt;
+                auto* turn = reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kPhysicalTurnSpeed);
+                turn[0] = std::clamp(tx, -0.15f, 0.15f);
+                turn[1] = std::clamp(ty, -0.15f, 0.15f);
+                turn[2] = std::clamp(tz, -0.15f, 0.15f);
+            }
+        }
+    }
+
+    // Safe altitude ceiling so player cannot fly into void
+    if (pz > 220.0f && vz > 0.0f) {
+        vz *= 0.7f;
+    }
+    writeClampedSpeed(vehBytes, vx, vy, vz, 3.2f);
+}
+
+void restoreVehicleDamageFlags(void* veh, bool keepProofsForGodMode) {
+    if (!veh || !isValidPtr(veh, 0x2B0, 4)) return;
+    auto* vehBytes = reinterpret_cast<uint8_t*>(veh);
+    vehBytes[GtAvcOffsets::kVehicleFlags1FF] |= GtAvcOffsets::kVehicleCanBeDamagedBit;
+    vehBytes[GtAvcOffsets::kVehicleFlags201] &= static_cast<uint8_t>(~GtAvcOffsets::kVehicleTyresDontBurstBit);
+    if (!keepProofsForGodMode) {
+        setEntityProofs(vehBytes, false);
+    }
+}
+
+void applyNoVehicleScratchMod(void* veh, bool godModeActive) {
+    bool enabled = g_noVehicleScratch.load(std::memory_order_relaxed);
+    if (!enabled) {
+        if (g_noScratchWasActive) {
+            g_noScratchWasActive = false;
+            if (g_lastScratchProtectedVeh) {
+                restoreVehicleDamageFlags(g_lastScratchProtectedVeh, godModeActive);
+                g_lastScratchProtectedVeh = nullptr;
+            }
+            if (veh) {
+                restoreVehicleDamageFlags(veh, godModeActive);
+            }
+        }
+        return;
+    }
+
+    g_noScratchWasActive = true;
+    if (!veh || !isValidPtr(veh, 0x2C0, 4)) return;
+
+    bool newlyEntered = (veh != g_lastScratchProtectedVeh);
+    if (newlyEntered && g_lastScratchProtectedVeh) {
+        restoreVehicleDamageFlags(g_lastScratchProtectedVeh, godModeActive);
+    }
+    g_lastScratchProtectedVeh = veh;
+
+    auto* vehBytes = reinterpret_cast<uint8_t*>(veh);
+    uint32_t vehClass = *reinterpret_cast<uint32_t*>(vehBytes + GtAvcOffsets::kVehicleClass);
+
+    // 1. Enable all entity proofs (+0x56/+0x57) + disable collision/panel damage (bCanBeDamaged = 0 at +0x1FF bit 6)
+    //    + prevent tyre bursts (bTyresDontBurst = 1 at +0x201 bit 1)
+    setEntityProofs(vehBytes, true);
+    vehBytes[GtAvcOffsets::kVehicleFlags1FF] &= static_cast<uint8_t>(
+        ~(GtAvcOffsets::kVehicleCanBeDamagedBit | GtAvcOffsets::kVehicleIsDamagedBit));
+    vehBytes[GtAvcOffsets::kVehicleFlags201] |= GtAvcOffsets::kVehicleTyresDontBurstBit;
+
+    // 2. Keep health at 1000.0f
+    auto* health = reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kVehicleHealth);
+    if (std::isfinite(*health) && *health < 1000.0f) {
+        *health = 1000.0f;
+    }
+
+    // 3. Silently keep CDamageManager (+0x2A4) / CBike damage bytes spotless without audio or door jitter
+    if (vehClass == 0) {
+        uint8_t* dm = vehBytes + GtAvcOffsets::kAutoDamageManager;
+        bool noDoorsCar = false;
+        void* handling = *reinterpret_cast<void**>(vehBytes + GtAvcOffsets::kVehicleHandlingData);
+        if (isValidPtr(handling, 0xD4, 4)) {
+            uint32_t hFlags = *reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const uint8_t*>(handling) + GtAvcOffsets::kHandlingFlags);
+            noDoorsCar = (hFlags & GtAvcOffsets::kHandlingFlagNoDoors) != 0;
+        }
+
+        bool hasVisualDamage = false;
+        if (dm[GtAvcOffsets::kDmgEngineStatus] != 0) hasVisualDamage = true;
+        for (int w = 0; w < 4; ++w) {
+            if (dm[GtAvcOffsets::kDmgWheelStatus + w] != 0) hasVisualDamage = true;
+        }
+        for (int d = 0; d < 6; ++d) {
+            uint8_t expected = (noDoorsCar && d >= 2) ? 3u : 0u;
+            if (dm[GtAvcOffsets::kDmgDoorStatus + d] != expected) hasVisualDamage = true;
+        }
+        if (*reinterpret_cast<uint32_t*>(dm + GtAvcOffsets::kDmgLightStatus) != 0 ||
+            *reinterpret_cast<uint32_t*>(dm + GtAvcOffsets::kDmgPanelStatus) != 0) {
+            hasVisualDamage = true;
+        }
+
+        // If the car was ALREADY dented/scratched when entering or enabling the toggle, call CAutomobile::Fix() ONCE
+        // to swap _dam RenderWare mesh atomics back to _ok; afterwards bCanBeDamaged=0 + zeroed bytes keep it spotless!
+        if (newlyEntered && hasVisualDamage && g_symbols.automobileFix.address) {
+            reinterpret_cast<FnVehicleFix>(g_symbols.automobileFix.address)(veh);
+        } else if (hasVisualDamage) {
+            dm[GtAvcOffsets::kDmgEngineStatus] = 0;
+            for (int w = 0; w < 4; ++w) dm[GtAvcOffsets::kDmgWheelStatus + w] = 0;
+            for (int d = 0; d < 6; ++d) {
+                dm[GtAvcOffsets::kDmgDoorStatus + d] = (noDoorsCar && d >= 2) ? 3u : 0u;
+            }
+            *reinterpret_cast<uint32_t*>(dm + GtAvcOffsets::kDmgLightStatus) = 0;
+            *reinterpret_cast<uint32_t*>(dm + GtAvcOffsets::kDmgPanelStatus) = 0;
+        }
+    } else if (vehClass == 5 && isValidPtr(veh, 0x490, 4)) {
+        vehBytes[GtAvcOffsets::kBikeWheelStatus] = 0;
+        vehBytes[GtAvcOffsets::kBikeWheelStatus + 1] = 0;
+        vehBytes[GtAvcOffsets::kBikeFlags488] &= static_cast<uint8_t>(~0x40u);
+    }
+}
+
 void applyContinuousCheats() {
     bool god = g_godMode.load(std::memory_order_relaxed);
     bool infAmmo = g_infiniteAmmo.load(std::memory_order_relaxed);
     bool neverWanted = g_neverWanted.load(std::memory_order_relaxed);
     bool needDisableGod = (!god && g_godModeWasActive);
+    bool vehSpeed = g_vehicleSpeedEnabled.load(std::memory_order_relaxed);
+    bool flying = g_flyingCarsEnabled.load(std::memory_order_relaxed);
+    bool needDisableFlying = (!flying && g_flyingWasActive);
+    bool noScratch = g_noVehicleScratch.load(std::memory_order_relaxed);
+    bool needDisableNoScratch = (!noScratch && g_noScratchWasActive);
 
-    if (!god && !infAmmo && !neverWanted && !needDisableGod) {
+    if (!god && !infAmmo && !neverWanted && !needDisableGod &&
+        !vehSpeed && !flying && !needDisableFlying && !noScratch && !needDisableNoScratch) {
         return;
     }
 
     void* ped = safeFindPlayerPed();
+    void* veh = ped ? safeFindPlayerVehicle() : nullptr;
+
+    // Apply vehicle continuous mods (safe even if ped is temporarily transitioning)
+    if (vehSpeed || flying || needDisableFlying || noScratch || needDisableNoScratch) {
+        applyNoVehicleScratchMod(veh, god);
+        applyVehicleSpeedMod(veh);
+        applyFlyingCarsMod(veh);
+    }
+
     if (!ped) return;
     auto* pedBytes = reinterpret_cast<uint8_t*>(ped);
 
@@ -788,7 +1464,6 @@ void applyContinuousCheats() {
         }
         setEntityProofs(pedBytes, true);
 
-        void* veh = safeFindPlayerVehicle();
         if (veh) {
             auto* vehBytes = reinterpret_cast<uint8_t*>(veh);
             auto* vehHealth = reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kVehicleHealth);
@@ -800,7 +1475,7 @@ void applyContinuousCheats() {
     } else if (needDisableGod) {
         g_godModeWasActive = false;
         setEntityProofs(pedBytes, false);
-        if (void* veh = safeFindPlayerVehicle()) {
+        if (veh && !noScratch) {
             setEntityProofs(reinterpret_cast<uint8_t*>(veh), false);
         }
     }
@@ -895,6 +1570,15 @@ void processGameTick() {
                 break;
             case ActionType::SelectWeapon:
                 executeSelectWeapon(act.param);
+                break;
+            case ActionType::SetPedModelId:
+                executeSetPedModelId(act.param);
+                break;
+            case ActionType::SetSpecialCharacter:
+                executeChangeSpecialSkin(act.textParam.c_str(), false);
+                break;
+            case ActionType::SetOutfit:
+                executeChangeSpecialSkin(act.textParam.c_str(), true);
                 break;
         }
     }
@@ -1125,4 +1809,54 @@ void ModSetTimeScale(float scale) {
 void ModSelectWeapon(int32_t weaponType) {
     MyModLogStep("UI_CMD", "Queued SelectWeapon(%d)", weaponType);
     enqueueAction(ActionType::SelectWeapon, weaponType);
+}
+
+void ModSetVehicleSpeedEnabled(bool enabled) {
+    g_vehicleSpeedEnabled.store(enabled, std::memory_order_relaxed);
+    MyModLogStep("CHEAT_EXEC", "VehicleSpeedEnabled = %s (mult=%.2fx)",
+                 enabled ? "ON" : "OFF", g_vehicleSpeedMultiplier.load(std::memory_order_relaxed));
+}
+
+void ModSetVehicleSpeedMultiplier(float multiplier) {
+    if (!std::isfinite(multiplier)) return;
+    multiplier = std::clamp(multiplier, 0.5f, 5.0f);
+    g_vehicleSpeedMultiplier.store(multiplier, std::memory_order_relaxed);
+    MyModLogStep("CHEAT_EXEC", "VehicleSpeedMultiplier = %.2fx (enabled=%s)",
+                 multiplier, g_vehicleSpeedEnabled.load(std::memory_order_relaxed) ? "ON" : "OFF");
+}
+
+void ModSetFlyingCarsEnabled(bool enabled) {
+    g_flyingCarsEnabled.store(enabled, std::memory_order_relaxed);
+    MyModLogStep("CHEAT_EXEC", "FlyingCarsEnabled = %s (flySpeed=%.2fx)",
+                 enabled ? "ON" : "OFF", g_flyingSpeedMultiplier.load(std::memory_order_relaxed));
+}
+
+void ModSetFlyingSpeedMultiplier(float multiplier) {
+    if (!std::isfinite(multiplier)) return;
+    multiplier = std::clamp(multiplier, 0.5f, 5.0f);
+    g_flyingSpeedMultiplier.store(multiplier, std::memory_order_relaxed);
+    MyModLogStep("CHEAT_EXEC", "FlyingSpeedMultiplier = %.2fx (enabled=%s)",
+                 multiplier, g_flyingCarsEnabled.load(std::memory_order_relaxed) ? "ON" : "OFF");
+}
+
+void ModSetNoVehicleScratch(bool enabled) {
+    g_noVehicleScratch.store(enabled, std::memory_order_relaxed);
+    MyModLogStep("CHEAT_EXEC", "NoVehicleScratch = %s", enabled ? "ON" : "OFF");
+}
+
+void ModSetPedModelId(int32_t modelId) {
+    MyModLogStep("UI_CMD", "Queued SetPedModelId(%d)", modelId);
+    enqueueAction(ActionType::SetPedModelId, modelId);
+}
+
+void ModSetSpecialCharacter(const char* modelName) {
+    if (!modelName || modelName[0] == '\0') return;
+    MyModLogStep("UI_CMD", "Queued SetSpecialCharacter('%s')", modelName);
+    enqueueTextAction(ActionType::SetSpecialCharacter, modelName);
+}
+
+void ModSetOutfit(const char* outfitName) {
+    if (!outfitName || outfitName[0] == '\0') return;
+    MyModLogStep("UI_CMD", "Queued SetOutfit('%s')", outfitName);
+    enqueueTextAction(ActionType::SetOutfit, outfitName);
 }

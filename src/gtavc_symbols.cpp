@@ -563,6 +563,10 @@ bool InitGtAvcSymbols() {
         {"_ZN6CTimer13ms_fTimeScaleE"},
         {"_ZN6CTimer13ms_fTimeScaleE"});
 
+    resolveSymbol(g_symbols.ms_fTimeStep, "CTimer::ms_fTimeStep", false, handle, scan,
+        {"_ZN6CTimer12ms_fTimeStepE"},
+        {"_ZN6CTimer12ms_fTimeStepE"});
+
     // 2. Player & world
     resolveSymbol(g_symbols.worldPlayers, "CWorld::Players", false, handle, scan,
         {"_ZN6CWorld7PlayersE"},
@@ -605,13 +609,49 @@ bool InitGtAvcSymbols() {
         {"_ZN4CPed12ClearWeaponsEv"},
         {"_ZN4CPed12ClearWeaponsE"});
 
+    resolveSymbol(g_symbols.pedAddWeaponModel, "CPed::AddWeaponModel", true, handle, scan,
+        {"_ZN4CPed14AddWeaponModelEi"},
+        {"_ZN4CPed14AddWeaponModelE"});
+
+    resolveSymbol(g_symbols.pedRemoveWeaponModel, "CPed::RemoveWeaponModel", true, handle, scan,
+        {"_ZN4CPed17RemoveWeaponModelEi"},
+        {"_ZN4CPed17RemoveWeaponModelE"});
+
+    resolveSymbol(g_symbols.pedSetModelIndex, "CPed::SetModelIndex", true, handle, scan,
+        {"_ZN4CPed13SetModelIndexEj", "_ZN10CPlayerPed13SetModelIndexEj"},
+        {"_ZN4CPed13SetModelIndexE", "_ZN10CPlayerPed13SetModelIndexE"});
+
+    resolveSymbol(g_symbols.pedDeleteRwObject, "CPed::DeleteRwObject", true, handle, scan,
+        {"_ZN4CPed14DeleteRwObjectEv", "_ZN7CEntity14DeleteRwObjectEv"},
+        {"_ZN4CPed14DeleteRwObjectE", "_ZN7CEntity14DeleteRwObjectE"});
+
+    resolveSymbol(g_symbols.pedUndress, "CPed::Undress", true, handle, scan,
+        {"_ZN4CPed7UndressEPKc", "_ZN10CPlayerPed7UndressEPKc"},
+        {"_ZN4CPed7UndressE", "_ZN10CPlayerPed7UndressE"});
+
+    resolveSymbol(g_symbols.pedDress, "CPed::Dress", true, handle, scan,
+        {"_ZN4CPed5DressEv", "_ZN10CPlayerPed5DressEv"},
+        {"_ZN4CPed5DressE", "_ZN10CPlayerPed5DressE"});
+
+    resolveSymbol(g_symbols.changePlayerModel, "ChangePlayerModel", true, handle, scan,
+        {"_Z17ChangePlayerModelPKc"},
+        {"_Z17ChangePlayerModel"});
+
     resolveSymbol(g_symbols.getWeaponInfo, "CWeaponInfo::GetWeaponInfo", true, handle, scan,
         {"_ZN11CWeaponInfo13GetWeaponInfoE11eWeaponType"},
         {"_ZN11CWeaponInfo13GetWeaponInfoE"});
 
+    resolveSymbol(g_symbols.modelInfoPtrs, "CModelInfo::ms_modelInfoPtrs", false, handle, scan,
+        {"_ZN10CModelInfo16ms_modelInfoPtrsE"},
+        {"_ZN10CModelInfo16ms_modelInfoPtrsE"});
+
     resolveSymbol(g_symbols.requestModel, "CStreaming::RequestModel", true, handle, scan,
         {"_ZN10CStreaming12RequestModelEii"},
         {"_ZN10CStreaming12RequestModelE"});
+
+    resolveSymbol(g_symbols.requestSpecialModel, "CStreaming::RequestSpecialModel", true, handle, scan,
+        {"_ZN10CStreaming19RequestSpecialModelEiPKci"},
+        {"_ZN10CStreaming19RequestSpecialModelE"});
 
     resolveSymbol(g_symbols.loadAllRequestedModels, "CStreaming::LoadAllRequestedModels", true, handle, scan,
         {"_ZN10CStreaming22LoadAllRequestedModelsEb"},
@@ -620,6 +660,55 @@ bool InitGtAvcSymbols() {
     resolveSymbol(g_symbols.setModelIsDeletable, "CStreaming::SetModelIsDeletable", true, handle, scan,
         {"_ZN10CStreaming19SetModelIsDeletableEi"},
         {"_ZN10CStreaming19SetModelIsDeletableE"});
+
+    resolveSymbol(g_symbols.extraObjectsDir, "CStreaming::ms_pExtraObjectsDir", false, handle, scan,
+        {"_ZN10CStreaming19ms_pExtraObjectsDirE"},
+        {"_ZN10CStreaming19ms_pExtraObjectsDirE"});
+
+    resolveSymbol(g_symbols.directoryFindItem, "CDirectory::FindItem", true, handle, scan,
+        {"_ZN10CDirectory8FindItemEPKcRjS2_"},
+        {"_ZN10CDirectory8FindItemEPKc"});
+
+    // 3b. Vehicle physics, flying, damage & input pad
+    resolveSymbol(g_symbols.vehicleAllDodosCheat, "CVehicle::bAllDodosCheat", false, handle, scan,
+        {"_ZN8CVehicle14bAllDodosCheatE"},
+        {"_ZN8CVehicle14bAllDodosCheatE"});
+
+    resolveSymbol(g_symbols.vehicleFlyingControl, "CVehicle::FlyingControl", true, handle, scan,
+        {"_ZN8CVehicle13FlyingControlE12eFlightModel"},
+        {"_ZN8CVehicle13FlyingControlE"});
+
+    resolveSymbol(g_symbols.physicalApplyMoveForce, "CPhysical::ApplyMoveForce", true, handle, scan,
+        {"_ZN9CPhysical14ApplyMoveForceEfff"},
+        {"_ZN9CPhysical14ApplyMoveForceE"});
+
+    resolveSymbol(g_symbols.damageResetStatus, "CDamageManager::ResetDamageStatus", true, handle, scan,
+        {"_ZN14CDamageManager17ResetDamageStatusEv"},
+        {"_ZN14CDamageManager17ResetDamageStatusE"});
+
+    resolveSymbol(g_symbols.padGetPad, "CPad::GetPad", true, handle, scan,
+        {"_ZN4CPad6GetPadEi"},
+        {"_ZN4CPad6GetPadE"});
+
+    resolveSymbol(g_symbols.padGetAccelerate, "CPad::GetAccelerate", true, handle, scan,
+        {"_ZN4CPad13GetAccelerateEv"},
+        {"_ZN4CPad13GetAccelerateE"});
+
+    resolveSymbol(g_symbols.padGetBrake, "CPad::GetBrake", true, handle, scan,
+        {"_ZN4CPad8GetBrakeEv"},
+        {"_ZN4CPad8GetBrakeE"});
+
+    resolveSymbol(g_symbols.padGetSteeringLR, "CPad::GetSteeringLeftRight", true, handle, scan,
+        {"_ZN4CPad20GetSteeringLeftRightEv"},
+        {"_ZN4CPad20GetSteeringLeftRightE"});
+
+    resolveSymbol(g_symbols.padGetSteeringUD, "CPad::GetSteeringUpDown", true, handle, scan,
+        {"_ZN4CPad17GetSteeringUpDownEv"},
+        {"_ZN4CPad17GetSteeringUpDownE"});
+
+    resolveSymbol(g_symbols.padGetHandBrake, "CPad::GetHandBrake", true, handle, scan,
+        {"_ZN4CPad12GetHandBrakeEv"},
+        {"_ZN4CPad12GetHandBrakeE"});
 
     // 4. Built-in GTA:VC v1.07 cheat functions (global C++ functions in libGTAVC.so)
     resolveSymbol(g_symbols.healthCheat, "HealthCheat", true, handle, scan,
@@ -773,6 +862,7 @@ void DumpGtAvcSymbolsLog() {
         &g_symbols.gameProcess,
         &g_symbols.timerUpdate,
         &g_symbols.ms_fTimeScale,
+        &g_symbols.ms_fTimeStep,
         &g_symbols.worldPlayers,
         &g_symbols.worldPlayerInFocus,
         &g_symbols.findPlayerPed,
@@ -783,10 +873,31 @@ void DumpGtAvcSymbolsLog() {
         &g_symbols.pedSetAmmo,
         &g_symbols.pedSetCurrentWeapon,
         &g_symbols.pedClearWeapons,
+        &g_symbols.pedAddWeaponModel,
+        &g_symbols.pedRemoveWeaponModel,
+        &g_symbols.pedSetModelIndex,
+        &g_symbols.pedDeleteRwObject,
+        &g_symbols.pedUndress,
+        &g_symbols.pedDress,
+        &g_symbols.changePlayerModel,
         &g_symbols.getWeaponInfo,
+        &g_symbols.modelInfoPtrs,
         &g_symbols.requestModel,
+        &g_symbols.requestSpecialModel,
         &g_symbols.loadAllRequestedModels,
         &g_symbols.setModelIsDeletable,
+        &g_symbols.extraObjectsDir,
+        &g_symbols.directoryFindItem,
+        &g_symbols.vehicleAllDodosCheat,
+        &g_symbols.vehicleFlyingControl,
+        &g_symbols.physicalApplyMoveForce,
+        &g_symbols.damageResetStatus,
+        &g_symbols.padGetPad,
+        &g_symbols.padGetAccelerate,
+        &g_symbols.padGetBrake,
+        &g_symbols.padGetSteeringLR,
+        &g_symbols.padGetSteeringUD,
+        &g_symbols.padGetHandBrake,
         &g_symbols.healthCheat,
         &g_symbols.armourCheat,
         &g_symbols.weaponCheat1,
@@ -868,12 +979,53 @@ void DumpGtAvcSymbolsLog() {
                 static_cast<unsigned>(GtAvcOffsets::kPedCurrentWeapon),
                 static_cast<unsigned>(GtAvcOffsets::kPlayerPedWanted),
                 static_cast<unsigned>(GtAvcOffsets::kWantedLevel));
-    MyModLogRaw("  CVehicle: m_fHealth=+0x%x, m_nVehicleClass=+0x%x | CWeaponInfo: clip=+0x%x, model1=+0x%x, model2=+0x%x, slot=+0x%x",
+    MyModLogRaw("  CVehicle: m_fHealth=+0x%x, m_nVehicleClass=+0x%x, m_pHandlingData=+0x%x(accel=+0x%x,maxVel=+0x%x,flags=+0x%x)",
                 static_cast<unsigned>(GtAvcOffsets::kVehicleHealth),
                 static_cast<unsigned>(GtAvcOffsets::kVehicleClass),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleHandlingData),
+                static_cast<unsigned>(GtAvcOffsets::kHandlingEngineAccel),
+                static_cast<unsigned>(GtAvcOffsets::kHandlingMaxVelocity),
+                static_cast<unsigned>(GtAvcOffsets::kHandlingFlags));
+    MyModLogRaw("  CPhysical/CMatrix: right=+0x%x, forward(up)=+0x%x, up(at)=+0x%x, pos=+0x%x, m_vecMoveSpeed=+0x%x, m_vecTurnSpeed=+0x%x, m_fMass=+0x%x",
+                static_cast<unsigned>(GtAvcOffsets::kEntityRight),
+                static_cast<unsigned>(GtAvcOffsets::kEntityForward),
+                static_cast<unsigned>(GtAvcOffsets::kEntityUp),
+                static_cast<unsigned>(GtAvcOffsets::kEntityPos),
+                static_cast<unsigned>(GtAvcOffsets::kPhysicalMoveSpeed),
+                static_cast<unsigned>(GtAvcOffsets::kPhysicalTurnSpeed),
+                static_cast<unsigned>(GtAvcOffsets::kPhysicalMass));
+    MyModLogRaw("  CVehicle Controls/Flags: steer=+0x%x, gas=+0x%x, brake=+0x%x, flags1FD=+0x%x(handbrake=0x%02x), flags1FF=+0x%x(damaged=0x%02x,canDmg=0x%02x), flags201=+0x%x(tyreProof=0x%02x)",
+                static_cast<unsigned>(GtAvcOffsets::kVehicleSteerAngle),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleGasPedal),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleBrakePedal),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleFlags1FD),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleHandbrakeBit),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleFlags1FF),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleIsDamagedBit),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleCanBeDamagedBit),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleFlags201),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleTyresDontBurstBit));
+    MyModLogRaw("  CAutomobile/CDamageManager(+0x%x): eng=+0x%x, wheels=+0x%x[4], doors=+0x%x[6], lights=+0x%x, panels=+0x%x, contactWheels=+0x%x | CBike: wheels=+0x%x[2], lean=+0x%x",
+                static_cast<unsigned>(GtAvcOffsets::kAutoDamageManager),
+                static_cast<unsigned>(GtAvcOffsets::kDmgEngineStatus),
+                static_cast<unsigned>(GtAvcOffsets::kDmgWheelStatus),
+                static_cast<unsigned>(GtAvcOffsets::kDmgDoorStatus),
+                static_cast<unsigned>(GtAvcOffsets::kDmgLightStatus),
+                static_cast<unsigned>(GtAvcOffsets::kDmgPanelStatus),
+                static_cast<unsigned>(GtAvcOffsets::kAutoNumContactWheels),
+                static_cast<unsigned>(GtAvcOffsets::kBikeWheelStatus),
+                static_cast<unsigned>(GtAvcOffsets::kBikeLeanInput));
+    MyModLogRaw("  CPed Models/Outfits: modelIdx=+0x%x, m_pWeaponModel=+0x%x, m_animGroup=+0x%x, m_ePedState=+0x%x, minigunBarrel=+0x%x | CWeaponInfo: clip=+0x%x, model1=+0x%x, model2=+0x%x, slot=+0x%x",
+                static_cast<unsigned>(GtAvcOffsets::kEntityModelIndex),
+                static_cast<unsigned>(GtAvcOffsets::kPedWeaponModel),
+                static_cast<unsigned>(GtAvcOffsets::kPedAnimGroup),
+                static_cast<unsigned>(GtAvcOffsets::kPedState),
+                static_cast<unsigned>(GtAvcOffsets::kPlayerPedMinigunBarrel),
                 static_cast<unsigned>(GtAvcOffsets::kWeaponInfoClipSize),
                 static_cast<unsigned>(GtAvcOffsets::kWeaponInfoModelId1),
                 static_cast<unsigned>(GtAvcOffsets::kWeaponInfoModelId2),
                 static_cast<unsigned>(GtAvcOffsets::kWeaponInfoSlot));
+    MyModLogRaw("  Verified v1.07 Outfits (.rodata 0x32d6e4..0x32d734): player, player2, player3, player4, player5, player6, player7, player8, player9, play10, play11 (+ play12)");
+    MyModLogRaw("  Verified v1.07 Special Characters (.rodata 0x32a34c..0x32a394): igbuddy, igcandy, igken, ighlary, igjezz, igphil, igsonny, igmerc, igdick, igdiaz");
     MyModLogRaw("------------------------------------------------------------");
 }
