@@ -27,6 +27,7 @@ namespace {
 JavaVM* g_vm = nullptr;
 jclass g_overlayClass = nullptr;
 jmethodID g_showSubtitleMethod = nullptr;
+jmethodID g_clearSubtitleMethod = nullptr;
 std::mutex g_jniMutex;
 
 // Main-thread ALooper dispatch state (captured in JNI_OnLoad if called on UI thread)
@@ -217,6 +218,62 @@ void JNICALL jniSetOutfit(JNIEnv* env, jclass, jstring jOutfitName) {
     clearException(env, "jniSetOutfit");
 }
 
+void JNICALL jniSetWeaponDamageMultiplier(JNIEnv*, jclass, jint weaponType, jfloat multiplier) {
+    ModSetWeaponDamageMultiplier(static_cast<int32_t>(weaponType), static_cast<float>(multiplier));
+}
+
+jfloat JNICALL jniGetWeaponDamageMultiplier(JNIEnv*, jclass, jint weaponType) {
+    return static_cast<jfloat>(ModGetWeaponDamageMultiplier(static_cast<int32_t>(weaponType)));
+}
+
+void JNICALL jniResetWeaponDamage(JNIEnv*, jclass, jint weaponType) {
+    ModResetWeaponDamage(static_cast<int32_t>(weaponType));
+}
+
+void JNICALL jniResetAllWeaponDamage(JNIEnv*, jclass) {
+    ModResetAllWeaponDamage();
+}
+
+void JNICALL jniSetFreeAimAllWeapons(JNIEnv*, jclass, jboolean enabled) {
+    ModSetFreeAimAllWeapons(enabled == JNI_TRUE);
+}
+
+void JNICALL jniSetVietnameseSubtitles(JNIEnv*, jclass, jboolean enabled) {
+    ModSetVietnameseSubtitles(enabled == JNI_TRUE);
+}
+
+jboolean JNICALL jniGetGodMode(JNIEnv*, jclass) {
+    return ModGetGodMode() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL jniGetInfiniteAmmo(JNIEnv*, jclass) {
+    return ModGetInfiniteAmmo() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL jniGetNeverWanted(JNIEnv*, jclass) {
+    return ModGetNeverWanted() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL jniGetVehicleSpeedEnabled(JNIEnv*, jclass) {
+    return ModGetVehicleSpeedEnabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL jniGetFlyingCarsEnabled(JNIEnv*, jclass) {
+    return ModGetFlyingCarsEnabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL jniGetNoVehicleScratch(JNIEnv*, jclass) {
+    return ModGetNoVehicleScratch() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL jniGetFreeAimAllWeapons(JNIEnv*, jclass) {
+    return ModGetFreeAimAllWeapons() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL jniGetVietnameseSubtitles(JNIEnv*, jclass) {
+    return ModGetVietnameseSubtitles() ? JNI_TRUE : JNI_FALSE;
+}
+
 void JNICALL jniLogStep(JNIEnv* env, jclass, jstring jMsg) {
     if (!env || !jMsg) return;
     if (env->ExceptionCheck()) return;
@@ -249,6 +306,20 @@ static const JNINativeMethod kNativeMethods[] = {
     {"nativeSetPedModelId", "(I)V", reinterpret_cast<void*>(jniSetPedModelId)},
     {"nativeSetSpecialCharacter", "(Ljava/lang/String;)V", reinterpret_cast<void*>(jniSetSpecialCharacter)},
     {"nativeSetOutfit", "(Ljava/lang/String;)V", reinterpret_cast<void*>(jniSetOutfit)},
+    {"nativeSetWeaponDamageMultiplier", "(IF)V", reinterpret_cast<void*>(jniSetWeaponDamageMultiplier)},
+    {"nativeGetWeaponDamageMultiplier", "(I)F", reinterpret_cast<void*>(jniGetWeaponDamageMultiplier)},
+    {"nativeResetWeaponDamage", "(I)V", reinterpret_cast<void*>(jniResetWeaponDamage)},
+    {"nativeResetAllWeaponDamage", "()V", reinterpret_cast<void*>(jniResetAllWeaponDamage)},
+    {"nativeSetFreeAimAllWeapons", "(Z)V", reinterpret_cast<void*>(jniSetFreeAimAllWeapons)},
+    {"nativeSetVietnameseSubtitles", "(Z)V", reinterpret_cast<void*>(jniSetVietnameseSubtitles)},
+    {"nativeGetGodMode", "()Z", reinterpret_cast<void*>(jniGetGodMode)},
+    {"nativeGetInfiniteAmmo", "()Z", reinterpret_cast<void*>(jniGetInfiniteAmmo)},
+    {"nativeGetNeverWanted", "()Z", reinterpret_cast<void*>(jniGetNeverWanted)},
+    {"nativeGetVehicleSpeedEnabled", "()Z", reinterpret_cast<void*>(jniGetVehicleSpeedEnabled)},
+    {"nativeGetFlyingCarsEnabled", "()Z", reinterpret_cast<void*>(jniGetFlyingCarsEnabled)},
+    {"nativeGetNoVehicleScratch", "()Z", reinterpret_cast<void*>(jniGetNoVehicleScratch)},
+    {"nativeGetFreeAimAllWeapons", "()Z", reinterpret_cast<void*>(jniGetFreeAimAllWeapons)},
+    {"nativeGetVietnameseSubtitles", "()Z", reinterpret_cast<void*>(jniGetVietnameseSubtitles)},
     {"nativeLogStep", "(Ljava/lang/String;)V", reinterpret_cast<void*>(jniLogStep)},
 };
 
@@ -750,6 +821,12 @@ int tryAttachOverlayOnCurrentThread(JNIEnv* env, bool onMainThread) {
         showSubMethod = nullptr;
     }
 
+    jmethodID clearSubMethod = env->GetStaticMethodID(
+        overlayClsLocal, "clearSubtitle", "()V");
+    if (clearException(env, "GetStaticMethodID(clearSubtitle)")) {
+        clearSubMethod = nullptr;
+    }
+
     auto globalCls = static_cast<jclass>(env->NewGlobalRef(overlayClsLocal));
     if (clearException(env, "NewGlobalRef(OverlayManager)") || !globalCls) {
         env->DeleteLocalRef(overlayClsLocal);
@@ -761,6 +838,7 @@ int tryAttachOverlayOnCurrentThread(JNIEnv* env, bool onMainThread) {
         std::lock_guard<std::mutex> lock(g_jniMutex);
         g_overlayClass = globalCls;
         g_showSubtitleMethod = showSubMethod;
+        g_clearSubtitleMethod = clearSubMethod;
     }
 
     MyModLogStep("OVERLAY_ATTACH", "Calling OverlayManager.attach(activity) -> will runOnUiThread");
@@ -930,6 +1008,43 @@ void OverlayNotifySubtitle(const char* utf8Text, int32_t durationMs) {
         env->DeleteLocalRef(jText);
         clearException(env, "OverlayNotifySubtitle");
     }
+
+    if (attached) {
+        g_vm->DetachCurrentThread();
+    }
+}
+
+void OverlayClearSubtitle() {
+    if (!g_vm) return;
+
+    jclass cls = nullptr;
+    jmethodID method = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_jniMutex);
+        cls = g_overlayClass;
+        method = g_clearSubtitleMethod;
+    }
+    if (!cls || !method) return;
+
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint status = g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (status == JNI_EDETACHED) {
+        if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+            return;
+        }
+        attached = true;
+    } else if (status != JNI_OK || !env) {
+        return;
+    }
+
+    if (env->ExceptionCheck()) {
+        if (attached) g_vm->DetachCurrentThread();
+        return;
+    }
+
+    env->CallStaticVoidMethod(cls, method);
+    clearException(env, "OverlayClearSubtitle");
 
     if (attached) {
         g_vm->DetachCurrentThread();

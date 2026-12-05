@@ -14,3 +14,6 @@ void InitOverlayJni(JavaVM* vm);
 // Thread-safe call from C++ hooks to display Vietnamese subtitles on Android TextView
 // and read them aloud via TextToSpeech (Locale("vi", "VN")).
 void OverlayNotifySubtitle(const char* utf8Text, int32_t durationMs);
+
+// Thread-safe call to immediately hide/clear the Android overlay subtitle TextView.
+void OverlayClearSubtitle();

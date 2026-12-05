@@ -64,11 +64,46 @@ constexpr uintptr_t kPlayerPedMinigunBarrel    = 0x71C; // RpAtomic* m_pMinigunB
 // CWanted
 constexpr uintptr_t kWantedLevel               = 0x20;  // int32_t m_nWantedLevel (0..6)
 
-// CWeaponInfo (sizeof = 0x64)
+// CWeaponInfo (sizeof = 0x64, array count = 37 [0..36], verified via LoadWeaponData & DoBulletImpact)
+constexpr size_t    kMaxWeaponTypes            = 37;
+constexpr size_t    kWeaponInfoSize            = 0x64;
+constexpr uintptr_t kWeaponInfoFireType        = 0x00;  // uint32_t m_eWeaponFire (0=Melee, 1=InstantHit, 2=Projectile, 3=AreaEffect, 4=Camera)
 constexpr uintptr_t kWeaponInfoClipSize        = 0x10;  // uint32_t m_nAmountofAmmunition
+constexpr uintptr_t kWeaponInfoDamage          = 0x14;  // int32_t m_nDamage (verified LoadWeaponData 0x25d044 & DoBulletImpact 0x256e1e)
 constexpr uintptr_t kWeaponInfoModelId1        = 0x54;  // int32_t m_nModelId
 constexpr uintptr_t kWeaponInfoModelId2        = 0x58;  // int32_t m_nModelId2 (e.g. minigun2 barrel)
+constexpr uintptr_t kWeaponInfoFlags           = 0x5C;  // uint32_t m_nFlags (verified LoadWeaponData 0x25d098 & ProcessPlayerWeapon)
 constexpr uintptr_t kWeaponInfoSlot            = 0x60;  // uint32_t m_nWeaponSlot
+
+// CWeaponInfo::m_nFlags verified bitmasks in libGTAVC.so v1.07
+constexpr uint32_t  kWeaponFlagCanAim          = 0x00000040u; // bit 6: CANAIM (ProcessPlayerWeapon, HandleTapToTarget)
+constexpr uint32_t  kWeaponFlagCanAimWithArm   = 0x00000080u; // bit 7: CANAIM_WITHARM (SetAimFlag, PointGunAt, CanWeRunAndFireWithWeapon)
+constexpr uint32_t  kWeaponFlagFirstPerson     = 0x00000100u; // bit 8: 1STPERSON
+constexpr uint32_t  kWeaponFlagHeavy           = 0x00000200u; // bit 9: HEAVY (blocks sprint/jump)
+
+// Verified eWeaponType enum IDs from CWeaponInfo::ms_aWeaponNames (0x3a6d0c) in libGTAVC.so v1.07
+constexpr int32_t   kWeaponTypeUnarmed         = 0;
+constexpr int32_t   kWeaponTypeKatana          = 10;
+constexpr int32_t   kWeaponTypeChainsaw        = 11;
+constexpr int32_t   kWeaponTypeGrenade         = 12;
+constexpr int32_t   kWeaponTypeRocket          = 16; // Rocket projectile
+constexpr int32_t   kWeaponTypeColt45          = 17;
+constexpr int32_t   kWeaponTypePython          = 18;
+constexpr int32_t   kWeaponTypeShotgun         = 19;
+constexpr int32_t   kWeaponTypeSpas12          = 20; // Spas12Shotgun (model 0x116)
+constexpr int32_t   kWeaponTypeStubby          = 21; // StubbyShotgun (model 0x117)
+constexpr int32_t   kWeaponTypeTec9            = 22;
+constexpr int32_t   kWeaponTypeUzi             = 23;
+constexpr int32_t   kWeaponTypeIngram          = 24;
+constexpr int32_t   kWeaponTypeMp5             = 25;
+constexpr int32_t   kWeaponTypeM4              = 26;
+constexpr int32_t   kWeaponTypeRuger           = 27;
+constexpr int32_t   kWeaponTypeSniper          = 28;
+constexpr int32_t   kWeaponTypeLaserSniper     = 29;
+constexpr int32_t   kWeaponTypeRocketLauncher  = 30; // RocketLauncher ("3 do ca" / Bazooka, slot 7, modelId1=0x11f=287)
+constexpr int32_t   kWeaponTypeFlameThrower    = 31;
+constexpr int32_t   kWeaponTypeM60             = 32;
+constexpr int32_t   kWeaponTypeMinigun         = 33;
 
 // tHandlingData
 constexpr uintptr_t kHandlingEngineAccel       = 0x80;  // float m_fEngineAcceleration (game units)
@@ -166,6 +201,7 @@ struct GtAvcSymbols {
     GtAvcSymbolEntry pedDress;               // CPed::Dress()
     GtAvcSymbolEntry changePlayerModel;      // ChangePlayerModel(const char*)
     GtAvcSymbolEntry getWeaponInfo;          // CWeaponInfo::GetWeaponInfo
+    GtAvcSymbolEntry cameraUseMouse3rdPerson; // CCamera::m_bUseMouse3rdPerson (free-aim 3rd person crosshair)
     GtAvcSymbolEntry modelInfoPtrs;          // CModelInfo::ms_modelInfoPtrs
     GtAvcSymbolEntry requestModel;           // CStreaming::RequestModel
     GtAvcSymbolEntry requestSpecialModel;    // CStreaming::RequestSpecialModel

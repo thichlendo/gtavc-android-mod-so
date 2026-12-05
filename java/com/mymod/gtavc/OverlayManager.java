@@ -27,13 +27,11 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.Button;
-import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -62,6 +60,20 @@ public class OverlayManager {
     public static native void nativeSetPedModelId(int modelId);
     public static native void nativeSetSpecialCharacter(String modelName);
     public static native void nativeSetOutfit(String outfitName);
+    public static native void nativeSetWeaponDamageMultiplier(int weaponType, float multiplier);
+    public static native float nativeGetWeaponDamageMultiplier(int weaponType);
+    public static native void nativeResetWeaponDamage(int weaponType);
+    public static native void nativeResetAllWeaponDamage();
+    public static native void nativeSetFreeAimAllWeapons(boolean enabled);
+    public static native void nativeSetVietnameseSubtitles(boolean enabled);
+    public static native boolean nativeGetGodMode();
+    public static native boolean nativeGetInfiniteAmmo();
+    public static native boolean nativeGetNeverWanted();
+    public static native boolean nativeGetVehicleSpeedEnabled();
+    public static native boolean nativeGetFlyingCarsEnabled();
+    public static native boolean nativeGetNoVehicleScratch();
+    public static native boolean nativeGetFreeAimAllWeapons();
+    public static native boolean nativeGetVietnameseSubtitles();
     public static native void nativeLogStep(String msg);
 
     private static void safeLog(String msg) {
@@ -86,6 +98,12 @@ public class OverlayManager {
     private boolean mTtsEnabled = true;
     private boolean mMenuVisible = false;
     private boolean mWheelActive = false;
+
+    // UI <-> C++ toggle refreshers invoked whenever Menu Mod opens
+    private final java.util.ArrayList<Runnable> mToggleRefreshers = new java.util.ArrayList<Runnable>();
+    private int mSelectedDamageWeaponId = 17; // Default selected gun: Colt .45
+    private String mSelectedDamageWeaponName = "Colt .45";
+    private Runnable mRefreshDamageUiTask = null;
 
     // 4-tap detection within 600ms
     private final long[] mTapTimes = new long[4];
@@ -192,6 +210,27 @@ public class OverlayManager {
         }
     }
 
+    public static void clearSubtitle() {
+        try {
+            final OverlayManager mgr = sInstance;
+            if (mgr == null) return;
+            mgr.mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        mgr.mHandler.removeCallbacks(mgr.mHideSubtitleTask);
+                        if (mgr.mSubtitleView != null) {
+                            mgr.mSubtitleView.setText("");
+                            mgr.mSubtitleView.setVisibility(View.GONE);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
     private int dp(int value) {
         return (int) TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, value, mActivity.getResources().getDisplayMetrics());
@@ -218,16 +257,16 @@ public class OverlayManager {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 2. Native Android Vietnamese Subtitle TextView anchored at bottom center
+        // 2. Single clean Android Vietnamese Subtitle TextView anchored at bottom edge
         mSubtitleView = new TextView(mActivity);
-        mSubtitleView.setTextColor(Color.WHITE);
-        mSubtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        mSubtitleView.setTextColor(0xFFFFF59D);
+        mSubtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f);
         mSubtitleView.setTypeface(Typeface.DEFAULT_BOLD);
         mSubtitleView.setGravity(Gravity.CENTER);
-        mSubtitleView.setShadowLayer(4f, 2f, 2f, Color.BLACK);
-        mSubtitleView.setPadding(dp(16), dp(8), dp(16), dp(8));
+        mSubtitleView.setShadowLayer(5f, 2f, 2f, Color.BLACK);
+        mSubtitleView.setPadding(dp(14), dp(7), dp(14), dp(7));
         GradientDrawable subBg = new GradientDrawable();
-        subBg.setColor(0x99000000);
+        subBg.setColor(0xB8000000);
         subBg.setCornerRadius(dp(10));
         mSubtitleView.setBackground(subBg);
         mSubtitleView.setVisibility(View.GONE);
@@ -237,9 +276,9 @@ public class OverlayManager {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        subLp.bottomMargin = dp(26);
-        subLp.leftMargin = dp(24);
-        subLp.rightMargin = dp(24);
+        subLp.bottomMargin = dp(16);
+        subLp.leftMargin = dp(20);
+        subLp.rightMargin = dp(20);
         mRootOverlay.addView(mSubtitleView, subLp);
 
         // 3. GTA V Weapon Wheel overlay (centered, hidden by default)
@@ -333,11 +372,29 @@ public class OverlayManager {
     private void toggleMenu() {
         try {
             mMenuVisible = !mMenuVisible;
+            if (mMenuVisible) {
+                refreshAllToggleStates();
+            }
             if (mMenuContainer != null) {
                 mMenuContainer.setVisibility(mMenuVisible ? View.VISIBLE : View.GONE);
             }
         } catch (Throwable t) {
             safeLog("toggleMenu EXCEPTION: " + t);
+        }
+    }
+
+    private void refreshAllToggleStates() {
+        for (int i = 0; i < mToggleRefreshers.size(); ++i) {
+            try {
+                mToggleRefreshers.get(i).run();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (mRefreshDamageUiTask != null) {
+            try {
+                mRefreshDamageUiTask.run();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -444,65 +501,52 @@ public class OverlayManager {
         body.addView(moneyRow);
 
         // --- Section 2: Công tắc chiến đấu & phụ đề ---
-        body.addView(createSectionHeader("TÍNH NĂNG & PHỤ ĐỀ"));
+        body.addView(createSectionHeader("TÍNH NĂNG CHIẾN ĐẤU & PHỤ ĐỀ"));
 
-        body.addView(createSwitchRow("Bất tử (Nhân vật & Xe đang lái)", false,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        try {
-                            nativeSetGodMode(isChecked);
-                        } catch (Throwable ignored) {
+        body.addView(createSyncedToggleRow("Bất tử nhân vật (God Mode)",
+                new BoolGetter() { public boolean get() { return nativeGetGodMode(); } },
+                new BoolSetter() { public void set(boolean v) { nativeSetGodMode(v); } }));
+
+        body.addView(createSyncedToggleRow("Vô hạn đạn",
+                new BoolGetter() { public boolean get() { return nativeGetInfiniteAmmo(); } },
+                new BoolSetter() { public void set(boolean v) { nativeSetInfiniteAmmo(v); } }));
+
+        body.addView(createSyncedToggleRow("Không bị cảnh sát truy nã (Never Wanted)",
+                new BoolGetter() { public boolean get() { return nativeGetNeverWanted(); } },
+                new BoolSetter() { public void set(boolean v) { nativeSetNeverWanted(v); } }));
+
+        body.addView(createSyncedToggleRow("Ngắm bắn tự do tất cả loại súng (Free Aim / Hồng tâm)",
+                new BoolGetter() { public boolean get() { return nativeGetFreeAimAllWeapons(); } },
+                new BoolSetter() {
+                    public void set(boolean v) {
+                        nativeSetFreeAimAllWeapons(v);
+                        Toast.makeText(mActivity,
+                                v ? "Đã BẬT Ngắm bắn tự do (Free Aim) cho toàn bộ súng!"
+                                  : "Đã TẮT Ngắm bắn tự do (khôi phục cờ gốc)",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }));
+
+        body.addView(createSyncedToggleRow("Dịch phụ đề sang Tiếng Việt",
+                new BoolGetter() { public boolean get() { return nativeGetVietnameseSubtitles(); } },
+                new BoolSetter() {
+                    public void set(boolean v) {
+                        mSubtitleEnabled = v;
+                        nativeSetVietnameseSubtitles(v);
+                        if (!v && mSubtitleView != null) {
+                            mHandler.removeCallbacks(mHideSubtitleTask);
+                            mSubtitleView.setVisibility(View.GONE);
                         }
                     }
                 }));
 
-        body.addView(createSwitchRow("Vô hạn đạn", false,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        try {
-                            nativeSetInfiniteAmmo(isChecked);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }));
-
-        body.addView(createSwitchRow("Không bị cảnh sát truy nã (Never Wanted)", false,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        try {
-                            nativeSetNeverWanted(isChecked);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }));
-
-        body.addView(createSwitchRow("Phụ đề nổi Android (Tiếng Việt)", mSubtitleEnabled,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        try {
-                            mSubtitleEnabled = isChecked;
-                            if (!isChecked && mSubtitleView != null) {
-                                mSubtitleView.setVisibility(View.GONE);
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }));
-
-        body.addView(createSwitchRow("Lồng tiếng Việt tự động (TTS)", mTtsEnabled,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        try {
-                            mTtsEnabled = isChecked;
-                            if (!isChecked && mTts != null) {
-                                mTts.stop();
-                            }
-                        } catch (Throwable ignored) {
+        body.addView(createSyncedToggleRow("Lồng tiếng Việt tự động (TTS)",
+                new BoolGetter() { public boolean get() { return mTtsEnabled; } },
+                new BoolSetter() {
+                    public void set(boolean v) {
+                        mTtsEnabled = v;
+                        if (!v && mTts != null) {
+                            mTts.stop();
                         }
                     }
                 }));
@@ -512,13 +556,13 @@ public class OverlayManager {
         LinearLayout actionRow = new LinearLayout(mActivity);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        Button allWeaponsBtn = createStyledButton("Cấp tất cả súng", 0xFF1E88E5);
+        Button allWeaponsBtn = createStyledButton("Nhận tất cả súng (+ 3 đô ca)", 0xFF1E88E5);
         allWeaponsBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 try {
                     nativeGiveAllWeapons();
-                    Toast.makeText(mActivity, "Đã cấp đầy đủ vũ khí!", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(mActivity, "Đã cấp đầy đủ vũ khí kèm 3 đô ca (9999 đạn)!", Toast.LENGTH_SHORT).show();
                 } catch (Throwable ignored) {
                 }
             }
@@ -542,6 +586,10 @@ public class OverlayManager {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         actionRow.addView(passMissionBtn, halfLp2);
         body.addView(actionRow);
+
+        // --- Section 3a: Tăng sát thương (Damage) cho từng loại súng ---
+        body.addView(createSectionHeader("SÁT THƯƠNG TỪNG LOẠI SÚNG (DAMAGE)"));
+        buildWeaponDamageSection(body);
 
         // --- Section 3b: Truy nã, Sửa xe & Thời tiết ---
         body.addView(createSectionHeader("TRUY NÃ, SỬA XE & THỜI TIẾT"));
@@ -647,23 +695,285 @@ public class OverlayManager {
         return tv;
     }
 
-    private View createSwitchRow(String label, boolean initial, CompoundButton.OnCheckedChangeListener listener) {
+    private interface BoolGetter {
+        boolean get();
+    }
+
+    private interface BoolSetter {
+        void set(boolean value);
+    }
+
+    private void applyToggleButtonStyle(Button btn, boolean isOn) {
+        btn.setText(isOn ? "BẬT" : "TẮT");
+        btn.setTextColor(Color.WHITE);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(isOn ? 0xFF2E7D32 : 0xFF455A64);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), isOn ? 0xFF81C784 : 0xFF78909C);
+        btn.setBackground(bg);
+    }
+
+    private View createSyncedToggleRow(String label, final BoolGetter getter, final BoolSetter setter) {
         LinearLayout row = new LinearLayout(mActivity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(8), dp(6), dp(8), dp(6));
+        row.setPadding(dp(8), dp(5), dp(8), dp(5));
 
         TextView tv = new TextView(mActivity);
         tv.setText(label);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tvLp.rightMargin = dp(8);
+        row.addView(tv, tvLp);
 
-        Switch sw = new Switch(mActivity);
-        sw.setChecked(initial);
-        sw.setOnCheckedChangeListener(listener);
-        row.addView(sw);
+        final Button toggleBtn = new Button(mActivity);
+        toggleBtn.setAllCaps(false);
+        toggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        toggleBtn.setPadding(dp(14), dp(5), dp(14), dp(5));
+        toggleBtn.setMinimumWidth(dp(72));
+        toggleBtn.setMinWidth(dp(72));
+        toggleBtn.setMinimumHeight(dp(34));
+        toggleBtn.setMinHeight(dp(34));
+
+        final Runnable refresh = new Runnable() {
+            @Override
+            public void run() {
+                boolean actual = false;
+                try {
+                    actual = getter.get();
+                } catch (Throwable ignored) {
+                }
+                applyToggleButtonStyle(toggleBtn, actual);
+            }
+        };
+        mToggleRefreshers.add(refresh);
+        refresh.run();
+
+        toggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    boolean cur = getter.get();
+                    boolean next = !cur;
+                    setter.set(next);
+                    // Read back real atomic state from C++ to guarantee 100% UI synchronization
+                    boolean actual = getter.get();
+                    applyToggleButtonStyle(toggleBtn, actual);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        row.addView(toggleBtn);
         return row;
+    }
+
+    private static class WeaponDamageEntry {
+        final int weaponId;
+        final String label;
+        WeaponDamageEntry(int weaponId, String label) {
+            this.weaponId = weaponId;
+            this.label = label;
+        }
+    }
+
+    // Verified eWeaponType IDs from libGTAVC.so v1.07 CWeaponInfo::ms_aWeaponNames (0x3a6d0c)
+    private static final WeaponDamageEntry[] DAMAGE_WEAPON_ENTRIES = new WeaponDamageEntry[] {
+        new WeaponDamageEntry(17, "Colt .45"),
+        new WeaponDamageEntry(18, "Python .357"),
+        new WeaponDamageEntry(19, "Shotgun"),
+        new WeaponDamageEntry(20, "Spas-12"),
+        new WeaponDamageEntry(23, "Uzi"),
+        new WeaponDamageEntry(25, "MP5"),
+        new WeaponDamageEntry(26, "M4"),
+        new WeaponDamageEntry(27, "Ruger / AK"),
+        new WeaponDamageEntry(28, "Sniper"),
+        new WeaponDamageEntry(29, "Laser Sniper"),
+        new WeaponDamageEntry(30, "3 đô ca (RPG)"),
+        new WeaponDamageEntry(31, "Phun lửa"),
+        new WeaponDamageEntry(32, "M60"),
+        new WeaponDamageEntry(33, "Minigun"),
+    };
+
+    private static final float[] DAMAGE_PRESET_VALUES = new float[] {
+        1.0f, 2.0f, 3.0f, 5.0f, 10.0f
+    };
+    private static final String[] DAMAGE_PRESET_LABELS = new String[] {
+        "1.0x", "2.0x", "3.0x", "5.0x", "10.0x (1-Hit)"
+    };
+
+    private void buildWeaponDamageSection(LinearLayout parent) {
+        LinearLayout box = new LinearLayout(mActivity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(8), dp(6), dp(8), dp(8));
+        GradientDrawable boxBg = new GradientDrawable();
+        boxBg.setColor(0xFF1D2030);
+        boxBg.setCornerRadius(dp(10));
+        box.setBackground(boxBg);
+
+        final TextView statusText = new TextView(mActivity);
+        statusText.setTextColor(0xFFFFD54F);
+        statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        statusText.setTypeface(Typeface.DEFAULT_BOLD);
+        statusText.setPadding(0, 0, 0, dp(6));
+        box.addView(statusText);
+
+        final Button[] weaponButtons = new Button[DAMAGE_WEAPON_ENTRIES.length];
+        final Button[] multButtons = new Button[DAMAGE_PRESET_VALUES.length];
+
+        final Runnable refreshDamageUi = new Runnable() {
+            @Override
+            public void run() {
+                float curMult = 1.0f;
+                try {
+                    curMult = nativeGetWeaponDamageMultiplier(mSelectedDamageWeaponId);
+                } catch (Throwable ignored) {
+                }
+                String tag = (curMult >= 9.9f) ? " (One-Hit Kill)" : "";
+                statusText.setText(String.format(Locale.US, "Đang chọn: %s  |  Sát thương: %.1fx%s",
+                        mSelectedDamageWeaponName, curMult, tag));
+
+                for (int i = 0; i < DAMAGE_WEAPON_ENTRIES.length; ++i) {
+                    if (weaponButtons[i] == null) continue;
+                    boolean selected = (DAMAGE_WEAPON_ENTRIES[i].weaponId == mSelectedDamageWeaponId);
+                    float wMult = 1.0f;
+                    try {
+                        wMult = nativeGetWeaponDamageMultiplier(DAMAGE_WEAPON_ENTRIES[i].weaponId);
+                    } catch (Throwable ignored) {
+                    }
+                    String lbl = (wMult > 1.05f)
+                            ? String.format(Locale.US, "%s (%.0fx)", DAMAGE_WEAPON_ENTRIES[i].label, wMult)
+                            : DAMAGE_WEAPON_ENTRIES[i].label;
+                    weaponButtons[i].setText(lbl);
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(selected ? 0xFFD81B60 : (wMult > 1.05f ? 0xFF1B5E20 : 0xFF282D42));
+                    bg.setCornerRadius(dp(7));
+                    weaponButtons[i].setBackground(bg);
+                }
+
+                for (int i = 0; i < DAMAGE_PRESET_VALUES.length; ++i) {
+                    if (multButtons[i] == null) continue;
+                    boolean active = Math.abs(curMult - DAMAGE_PRESET_VALUES[i]) < 0.05f;
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(active ? 0xFF2E7D32 : 0xFF37474F);
+                    bg.setCornerRadius(dp(7));
+                    multButtons[i].setBackground(bg);
+                }
+            }
+        };
+        mRefreshDamageUiTask = refreshDamageUi;
+
+        // 2-column selectable weapon grid
+        for (int i = 0; i < DAMAGE_WEAPON_ENTRIES.length; i += 2) {
+            LinearLayout row = new LinearLayout(mActivity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int j = 0; j < 2; ++j) {
+                int idx = i + j;
+                if (idx >= DAMAGE_WEAPON_ENTRIES.length) break;
+                final WeaponDamageEntry entry = DAMAGE_WEAPON_ENTRIES[idx];
+                Button btn = createStyledButton(entry.label, 0xFF282D42);
+                btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                btn.setPadding(dp(6), dp(5), dp(6), dp(5));
+                btn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        mSelectedDamageWeaponId = entry.weaponId;
+                        mSelectedDamageWeaponName = entry.label;
+                        refreshDamageUi.run();
+                    }
+                });
+                weaponButtons[idx] = btn;
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp.setMargins(dp(2), dp(2), dp(2), dp(2));
+                row.addView(btn, lp);
+            }
+            box.addView(row);
+        }
+
+        // Multiplier preset row (1.0x / 2.0x / 3.0x / 5.0x / 10.0x One-Hit)
+        LinearLayout multRow = new LinearLayout(mActivity);
+        multRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams multRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        multRowLp.topMargin = dp(8);
+        multRow.setLayoutParams(multRowLp);
+
+        for (int i = 0; i < DAMAGE_PRESET_VALUES.length; ++i) {
+            final float multVal = DAMAGE_PRESET_VALUES[i];
+            Button mBtn = createStyledButton(DAMAGE_PRESET_LABELS[i], 0xFF37474F);
+            mBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            mBtn.setPadding(dp(4), dp(6), dp(4), dp(6));
+            mBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        nativeSetWeaponDamageMultiplier(mSelectedDamageWeaponId, multVal);
+                        refreshDamageUi.run();
+                        Toast.makeText(mActivity,
+                                String.format(Locale.US, "%s: sát thương %.1fx", mSelectedDamageWeaponName, multVal),
+                                Toast.LENGTH_SHORT).show();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            multButtons[i] = mBtn;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i + 1 < DAMAGE_PRESET_VALUES.length) lp.rightMargin = dp(4);
+            multRow.addView(mBtn, lp);
+        }
+        box.addView(multRow);
+
+        // Reset buttons row
+        LinearLayout resetRow = new LinearLayout(mActivity);
+        resetRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams resetRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        resetRowLp.topMargin = dp(6);
+        resetRow.setLayoutParams(resetRowLp);
+
+        Button resetOneBtn = createStyledButton("Reset sát thương khẩu này", 0xFF546E7A);
+        resetOneBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        resetOneBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    nativeResetWeaponDamage(mSelectedDamageWeaponId);
+                    refreshDamageUi.run();
+                    Toast.makeText(mActivity, "Đã reset sát thương " + mSelectedDamageWeaponName + " về gốc (1.0x)",
+                            Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        LinearLayout.LayoutParams rLp1 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rLp1.rightMargin = dp(6);
+        resetRow.addView(resetOneBtn, rLp1);
+
+        Button resetAllBtn = createStyledButton("Reset tất cả về gốc", 0xFFB71C1C);
+        resetAllBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        resetAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    nativeResetAllWeaponDamage();
+                    refreshDamageUi.run();
+                    Toast.makeText(mActivity, "Đã reset sát thương TẤT CẢ vũ khí về gốc (1.0x)",
+                            Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        resetRow.addView(resetAllBtn, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(resetRow);
+
+        refreshDamageUi.run();
+        parent.addView(box);
     }
 
     private Button createStyledButton(String text, int bgColor) {
@@ -729,16 +1039,9 @@ public class OverlayManager {
 
     private void buildVehicleModsSection(LinearLayout parent) {
         // 1. Vehicle Speed toggle + slider (0.5x - 5.0x) + Reset 1.0x
-        parent.addView(createSwitchRow("Bật chỉnh tốc độ xe", false,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        try {
-                            nativeSetVehicleSpeedEnabled(isChecked);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }));
+        parent.addView(createSyncedToggleRow("Bật chỉnh tốc độ xe",
+                new BoolGetter() { public boolean get() { return nativeGetVehicleSpeedEnabled(); } },
+                new BoolSetter() { public void set(boolean v) { nativeSetVehicleSpeedEnabled(v); } }));
 
         parent.addView(createMultiplierSliderRow("Tốc độ xe", 1.0f, new MultiplierChangeListener() {
             @Override
@@ -751,18 +1054,15 @@ public class OverlayManager {
         }));
 
         // 2. Flying Cars toggle + Flying Speed slider (0.5x - 5.0x) + Reset 1.0x
-        parent.addView(createSwitchRow("Xe bay (Ô tô & Xe máy)", false,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        try {
-                            nativeSetFlyingCarsEnabled(isChecked);
-                            Toast.makeText(mActivity,
-                                    isChecked ? "Đã bật Xe bay! Tăng tốc + kéo lùi/phanh tay để cất cánh"
-                                              : "Đã tắt Xe bay",
-                                    Toast.LENGTH_SHORT).show();
-                        } catch (Throwable ignored) {
-                        }
+        parent.addView(createSyncedToggleRow("Xe bay (Ô tô & Xe máy)",
+                new BoolGetter() { public boolean get() { return nativeGetFlyingCarsEnabled(); } },
+                new BoolSetter() {
+                    public void set(boolean v) {
+                        nativeSetFlyingCarsEnabled(v);
+                        Toast.makeText(mActivity,
+                                v ? "Đã bật Xe bay! Tăng tốc + kéo lùi/phanh tay để cất cánh"
+                                  : "Đã tắt Xe bay",
+                                Toast.LENGTH_SHORT).show();
                     }
                 }));
 
@@ -776,15 +1076,16 @@ public class OverlayManager {
             }
         }));
 
-        // 3. No Vehicle Scratch / No Dent toggle
-        parent.addView(createSwitchRow("Xe không bị trầy xước / móp méo", false,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        try {
-                            nativeSetNoVehicleScratch(isChecked);
-                        } catch (Throwable ignored) {
-                        }
+        // 3. No Vehicle Damage / Scratch toggle (100% synced with C++ atomic & immediately restores flags on OFF)
+        parent.addView(createSyncedToggleRow("Xe không bị hỏng / không trầy xước",
+                new BoolGetter() { public boolean get() { return nativeGetNoVehicleScratch(); } },
+                new BoolSetter() {
+                    public void set(boolean v) {
+                        nativeSetNoVehicleScratch(v);
+                        Toast.makeText(mActivity,
+                                v ? "Đã BẬT bảo vệ xe không hỏng / không trầy xước"
+                                  : "Đã TẮT bảo vệ xe — xe nhận sát thương bình thường",
+                                Toast.LENGTH_SHORT).show();
                     }
                 }));
     }
@@ -1218,11 +1519,11 @@ public class OverlayManager {
     // --- GTA V Weapon Wheel View ---
     private static class WeaponWheelView extends View {
         private static final String[] LABELS = {
-            "Tay không", "Katana", "Lựu đạn", "Python",
-            "Spaz 12", "MP5", "M4", "Minigun"
+            "Tay không", "Katana", "Python", "Spas-12",
+            "MP5", "M4", "3 đô ca", "Minigun"
         };
         private static final int[] WEAPON_IDS = {
-            0, 10, 12, 18, 21, 25, 26, 33
+            0, 10, 18, 20, 25, 26, 30, 33
         };
 
         private final Paint mBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);

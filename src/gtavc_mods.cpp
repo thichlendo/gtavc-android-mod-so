@@ -1,5 +1,6 @@
 #include "gtavc_mods.h"
 #include "gtavc_symbols.h"
+#include "gtavc_vi_translator.h"
 #include "mymod_logger.h"
 #include "overlay_jni.h"
 #include "SubstrateHook.h"
@@ -63,20 +64,29 @@ FnVoid0 g_origGameProcess = nullptr;
 FnVoid0 g_origTimerUpdate = nullptr;
 void* g_origAddMessageRaw = nullptr;
 void* g_origAddMessageJumpQRaw = nullptr;
+void* g_origAddBigMessageRaw = nullptr;
 void* g_origHudSetMessageRaw = nullptr;
 void* g_origHudSetHelpMessageRaw = nullptr;
 
 // Per-hook text encoding discovered from the real mangled symbol in libGTAVC.so
 TextParamEncoding g_encAddMessage = TextParamEncoding::Ucs2;
 TextParamEncoding g_encAddMessageJumpQ = TextParamEncoding::Ucs2;
+TextParamEncoding g_encAddBigMessage = TextParamEncoding::Ucs2;
 TextParamEncoding g_encHudSetMessage = TextParamEncoding::Ucs2;
 TextParamEncoding g_encHudSetHelpMessage = TextParamEncoding::Ucs2;
+
+// Permanent static empty strings passed to original GTA subtitle functions when Vietnamese
+// translation is ON so the game keeps exact message timing without rendering English underneath.
+static uint16_t kEmptyUcs2[1] = {0};
+static char     kEmptyUtf8[1] = {0};
+static uint32_t kEmptyWide32[1] = {0};
 
 // One-shot diagnostic flags
 std::atomic<bool> g_loggedFirstGameProcess{false};
 std::atomic<bool> g_loggedFirstTimerUpdate{false};
 std::atomic<bool> g_loggedFirstAddMessage{false};
 std::atomic<bool> g_loggedFirstAddMessageJumpQ{false};
+std::atomic<bool> g_loggedFirstAddBigMessage{false};
 std::atomic<bool> g_loggedFirstHudSetMessage{false};
 std::atomic<bool> g_loggedFirstHudSetHelpMessage{false};
 
@@ -88,7 +98,7 @@ std::atomic<bool> g_hasPendingTimeScale{false};
 std::atomic<float> g_pendingTimeScale{1.0f};
 bool g_godModeWasActive = false;
 
-// New v1.07 continuous vehicle feature state
+// Vehicle continuous feature state
 std::atomic<bool> g_vehicleSpeedEnabled{false};
 std::atomic<float> g_vehicleSpeedMultiplier{1.0f};
 std::atomic<bool> g_flyingCarsEnabled{false};
@@ -96,7 +106,31 @@ std::atomic<float> g_flyingSpeedMultiplier{1.0f};
 std::atomic<bool> g_noVehicleScratch{false};
 bool g_flyingWasActive = false;
 bool g_noScratchWasActive = false;
-void* g_lastScratchProtectedVeh = nullptr;
+void* g_lastProtectedVehicle = nullptr;
+
+// Weapon Damage Multiplier & Free Aim state (snapshotted on Main Game Thread once CWeaponInfo is ready)
+bool g_weaponDefaultsCaptured = false;
+int32_t g_defaultWeaponDamage[GtAvcOffsets::kMaxWeaponTypes] = {};
+uint32_t g_defaultWeaponFlags[GtAvcOffsets::kMaxWeaponTypes] = {};
+uint8_t g_defaultUseMouse3rdPerson = 0;
+bool g_capturedMouse3rdPerson = false;
+
+std::atomic<float> g_weaponDamageMult[GtAvcOffsets::kMaxWeaponTypes];
+std::atomic<bool> g_weaponDamageDirty{false};
+std::atomic<bool> g_freeAimAllWeapons{false};
+bool g_freeAimWasActive = false;
+
+// Vietnamese subtitle replacement toggle (ON by default, synced with OverlayManager.java)
+std::atomic<bool> g_vietnameseSubEnabled{true};
+
+struct WeaponMultInitializer {
+    WeaponMultInitializer() {
+        for (size_t i = 0; i < GtAvcOffsets::kMaxWeaponTypes; ++i) {
+            g_weaponDamageMult[i].store(1.0f, std::memory_order_relaxed);
+        }
+    }
+};
+WeaponMultInitializer g_weaponMultInit;
 
 enum class ActionType {
     AddMoney,
@@ -177,40 +211,21 @@ void enqueueTextAction(ActionType type, const char* text) {
     g_actionQueue.push_back({type, 0, std::string(text)});
 }
 
-// --- Subtitle Cleaning & Read-Only Decoding ---
+// --- Subtitle Cleaning, Vietnamese Translation & Native Layer Suppression ---
 
-std::string cleanGtaTags(const std::string& raw) {
-    std::string clean;
-    clean.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-        unsigned char c = static_cast<unsigned char>(raw[i]);
-        if (c == '~') {
-            size_t end = raw.find('~', i + 1);
-            if (end != std::string::npos && end - i <= 16) {
-                if (end - i == 2 && (raw[i + 1] == 'n' || raw[i + 1] == 'N')) {
-                    clean.push_back(' ');
-                }
-                i = end;
-                continue;
-            }
-        }
-        if (c < 0x20 && c != '\n' && c != '\t') {
-            continue;
-        }
-        clean.push_back(raw[i]);
+uintptr_t emptyPtrForEncoding(TextParamEncoding enc) {
+    switch (enc) {
+        case TextParamEncoding::Ucs2:   return reinterpret_cast<uintptr_t>(kEmptyUcs2);
+        case TextParamEncoding::Utf8:   return reinterpret_cast<uintptr_t>(kEmptyUtf8);
+        case TextParamEncoding::Wide32: return reinterpret_cast<uintptr_t>(kEmptyWide32);
+        default:                        return reinterpret_cast<uintptr_t>(kEmptyUcs2);
     }
+}
 
-    size_t start = 0;
-    while (start < clean.size() &&
-           (clean[start] == ' ' || clean[start] == '\t' || clean[start] == '\n')) {
-        ++start;
-    }
-    size_t stop = clean.size();
-    while (stop > start &&
-           (clean[stop - 1] == ' ' || clean[stop - 1] == '\t' || clean[stop - 1] == '\n')) {
-        --stop;
-    }
-    return clean.substr(start, stop - start);
+bool isOurEmptyTextPtr(uintptr_t ptr) {
+    return ptr == reinterpret_cast<uintptr_t>(kEmptyUcs2) ||
+           ptr == reinterpret_cast<uintptr_t>(kEmptyUtf8) ||
+           ptr == reinterpret_cast<uintptr_t>(kEmptyWide32);
 }
 
 void appendCodepointUtf8(std::string& out, uint32_t cp) {
@@ -235,6 +250,9 @@ void appendCodepointUtf8(std::string& out, uint32_t cp) {
 }
 
 std::string decodeGameTextToCleanUtf8(uintptr_t textPtr, TextParamEncoding enc) {
+    if (textPtr < 0x10000u || isOurEmptyTextPtr(textPtr)) {
+        return {};
+    }
     size_t align = (enc == TextParamEncoding::Ucs2) ? 2 :
                    (enc == TextParamEncoding::Wide32) ? 4 : 1;
     if (!isValidPtr(reinterpret_cast<const void*>(textPtr), align, align)) {
@@ -283,112 +301,159 @@ std::string decodeGameTextToCleanUtf8(uintptr_t textPtr, TextParamEncoding enc) 
         return {};
     }
 
-    return cleanGtaTags(raw);
+    return CleanGtaControlTags(raw);
 }
 
-void dispatchSubtitle(uintptr_t textPtr, TextParamEncoding enc, uint32_t durationMs) {
-    if (textPtr < 0x10000u) return;
-    std::string utf8 = decodeGameTextToCleanUtf8(textPtr, enc);
-    if (utf8.empty()) return;
+// Intercepts a game subtitle/message pointer.
+// Returns the pointer that should be forwarded to the original GTA function:
+// - When Vietnamese translation is ON: decodes, cleans ~...~ tags, translates to accented Vietnamese,
+//   dispatches to Overlay, and returns a static empty string so the game NEVER draws English underneath.
+// - When Vietnamese translation is OFF: returns the untouched original textPtr.
+uintptr_t interceptGameSubtitle(uintptr_t textPtr, TextParamEncoding enc, uint32_t durationMs) {
+    if (!g_vietnameseSubEnabled.load(std::memory_order_acquire)) {
+        return textPtr;
+    }
 
+    if (textPtr < 0x10000u || isOurEmptyTextPtr(textPtr)) {
+        return emptyPtrForEncoding(enc);
+    }
+
+    std::string cleanEn = decodeGameTextToCleanUtf8(textPtr, enc);
+    if (cleanEn.empty()) {
+        return emptyPtrForEncoding(enc);
+    }
+
+    std::string viText = TranslateGtavcToVietnamese(cleanEn);
+    if (viText.empty()) {
+        return emptyPtrForEncoding(enc);
+    }
+
+    bool shouldSend = true;
     {
         std::lock_guard<std::mutex> lock(g_subMutex);
-        if (utf8 == g_lastSubtitle) {
-            return;
+        if (viText == g_lastSubtitle) {
+            shouldSend = false;
+        } else {
+            g_lastSubtitle = viText;
         }
-        g_lastSubtitle = utf8;
     }
 
-    if (durationMs < 2000) durationMs = 4500;
-    if (durationMs > 12000) durationMs = 12000;
-    OverlayNotifySubtitle(utf8.c_str(), static_cast<int32_t>(durationMs));
+    if (shouldSend) {
+        if (durationMs < 2500) durationMs = 4500;
+        if (durationMs > 15000) durationMs = 15000;
+        OverlayNotifySubtitle(viText.c_str(), static_cast<int32_t>(durationMs));
+    }
+
+    return emptyPtrForEncoding(enc);
 }
 
-// --- Read-Only Subtitle Hooks (strictly verified against libGTAVC.so ABI) ---
+// --- Subtitle Hooks (strictly verified against libGTAVC.so ABI) ---
 
-void onAddMessageEnter(uintptr_t a0, uintptr_t a1) {
+uintptr_t onAddMessageEnter(uintptr_t a0, uintptr_t a1) {
     if (!g_loggedFirstAddMessage.exchange(true, std::memory_order_relaxed)) {
-        MyModLogStep("HOOK_FIRST_CALL", "CMessages::AddMessage invoked (text=0x%08x, time=%u, enc=%s)",
-                     static_cast<unsigned>(a0), static_cast<unsigned>(a1), TextEncodingName(g_encAddMessage));
+        MyModLogStep("HOOK_FIRST_CALL", "CMessages::AddMessage invoked (text=0x%08x, time=%u, enc=%s, viSub=%s)",
+                     static_cast<unsigned>(a0), static_cast<unsigned>(a1), TextEncodingName(g_encAddMessage),
+                     g_vietnameseSubEnabled.load(std::memory_order_relaxed) ? "ON" : "OFF");
     }
-    dispatchSubtitle(a0, g_encAddMessage, static_cast<uint32_t>(a1));
+    return interceptGameSubtitle(a0, g_encAddMessage, static_cast<uint32_t>(a1));
 }
 
 void hookAddMessage_3(uintptr_t a0, uintptr_t a1, uintptr_t a2) {
-    onAddMessageEnter(a0, a1);
-    if (g_origAddMessageRaw) reinterpret_cast<FnScalar3>(g_origAddMessageRaw)(a0, a1, a2);
+    uintptr_t fwd = onAddMessageEnter(a0, a1);
+    if (g_origAddMessageRaw) reinterpret_cast<FnScalar3>(g_origAddMessageRaw)(fwd, a1, a2);
 }
 void hookAddMessage_4(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    onAddMessageEnter(a0, a1);
-    if (g_origAddMessageRaw) reinterpret_cast<FnScalar4>(g_origAddMessageRaw)(a0, a1, a2, a3);
+    uintptr_t fwd = onAddMessageEnter(a0, a1);
+    if (g_origAddMessageRaw) reinterpret_cast<FnScalar4>(g_origAddMessageRaw)(fwd, a1, a2, a3);
 }
 void hookAddMessage_5(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
-    onAddMessageEnter(a0, a1);
-    if (g_origAddMessageRaw) reinterpret_cast<FnScalar5>(g_origAddMessageRaw)(a0, a1, a2, a3, a4);
+    uintptr_t fwd = onAddMessageEnter(a0, a1);
+    if (g_origAddMessageRaw) reinterpret_cast<FnScalar5>(g_origAddMessageRaw)(fwd, a1, a2, a3, a4);
 }
 
-void onAddMessageJumpQEnter(uintptr_t a0, uintptr_t a1) {
+uintptr_t onAddMessageJumpQEnter(uintptr_t a0, uintptr_t a1) {
     if (!g_loggedFirstAddMessageJumpQ.exchange(true, std::memory_order_relaxed)) {
         MyModLogStep("HOOK_FIRST_CALL", "CMessages::AddMessageJumpQ invoked (text=0x%08x, time=%u, enc=%s)",
                      static_cast<unsigned>(a0), static_cast<unsigned>(a1), TextEncodingName(g_encAddMessageJumpQ));
     }
-    dispatchSubtitle(a0, g_encAddMessageJumpQ, static_cast<uint32_t>(a1));
+    return interceptGameSubtitle(a0, g_encAddMessageJumpQ, static_cast<uint32_t>(a1));
 }
 
 void hookAddMessageJumpQ_3(uintptr_t a0, uintptr_t a1, uintptr_t a2) {
-    onAddMessageJumpQEnter(a0, a1);
-    if (g_origAddMessageJumpQRaw) reinterpret_cast<FnScalar3>(g_origAddMessageJumpQRaw)(a0, a1, a2);
+    uintptr_t fwd = onAddMessageJumpQEnter(a0, a1);
+    if (g_origAddMessageJumpQRaw) reinterpret_cast<FnScalar3>(g_origAddMessageJumpQRaw)(fwd, a1, a2);
 }
 void hookAddMessageJumpQ_4(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    onAddMessageJumpQEnter(a0, a1);
-    if (g_origAddMessageJumpQRaw) reinterpret_cast<FnScalar4>(g_origAddMessageJumpQRaw)(a0, a1, a2, a3);
+    uintptr_t fwd = onAddMessageJumpQEnter(a0, a1);
+    if (g_origAddMessageJumpQRaw) reinterpret_cast<FnScalar4>(g_origAddMessageJumpQRaw)(fwd, a1, a2, a3);
 }
 void hookAddMessageJumpQ_5(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
-    onAddMessageJumpQEnter(a0, a1);
-    if (g_origAddMessageJumpQRaw) reinterpret_cast<FnScalar5>(g_origAddMessageJumpQRaw)(a0, a1, a2, a3, a4);
+    uintptr_t fwd = onAddMessageJumpQEnter(a0, a1);
+    if (g_origAddMessageJumpQRaw) reinterpret_cast<FnScalar5>(g_origAddMessageJumpQRaw)(fwd, a1, a2, a3, a4);
 }
 
-void onHudSetMessageEnter(uintptr_t a0) {
+uintptr_t onAddBigMessageEnter(uintptr_t a0, uintptr_t a1) {
+    if (!g_loggedFirstAddBigMessage.exchange(true, std::memory_order_relaxed)) {
+        MyModLogStep("HOOK_FIRST_CALL", "CMessages::AddBigMessage invoked (text=0x%08x, time=%u, enc=%s)",
+                     static_cast<unsigned>(a0), static_cast<unsigned>(a1), TextEncodingName(g_encAddBigMessage));
+    }
+    return interceptGameSubtitle(a0, g_encAddBigMessage, static_cast<uint32_t>(a1));
+}
+
+void hookAddBigMessage_3(uintptr_t a0, uintptr_t a1, uintptr_t a2) {
+    uintptr_t fwd = onAddBigMessageEnter(a0, a1);
+    if (g_origAddBigMessageRaw) reinterpret_cast<FnScalar3>(g_origAddBigMessageRaw)(fwd, a1, a2);
+}
+void hookAddBigMessage_4(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    uintptr_t fwd = onAddBigMessageEnter(a0, a1);
+    if (g_origAddBigMessageRaw) reinterpret_cast<FnScalar4>(g_origAddBigMessageRaw)(fwd, a1, a2, a3);
+}
+void hookAddBigMessage_5(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
+    uintptr_t fwd = onAddBigMessageEnter(a0, a1);
+    if (g_origAddBigMessageRaw) reinterpret_cast<FnScalar5>(g_origAddBigMessageRaw)(fwd, a1, a2, a3, a4);
+}
+
+uintptr_t onHudSetMessageEnter(uintptr_t a0) {
     if (!g_loggedFirstHudSetMessage.exchange(true, std::memory_order_relaxed)) {
         MyModLogStep("HOOK_FIRST_CALL", "CHud::SetMessage invoked (text=0x%08x, enc=%s)",
                      static_cast<unsigned>(a0), TextEncodingName(g_encHudSetMessage));
     }
-    dispatchSubtitle(a0, g_encHudSetMessage, 4500);
+    return interceptGameSubtitle(a0, g_encHudSetMessage, 4500);
 }
 
 void hookHudSetMessage_1(uintptr_t a0) {
-    onHudSetMessageEnter(a0);
-    if (g_origHudSetMessageRaw) reinterpret_cast<FnScalar1>(g_origHudSetMessageRaw)(a0);
+    uintptr_t fwd = onHudSetMessageEnter(a0);
+    if (g_origHudSetMessageRaw) reinterpret_cast<FnScalar1>(g_origHudSetMessageRaw)(fwd);
 }
 void hookHudSetMessage_2(uintptr_t a0, uintptr_t a1) {
-    onHudSetMessageEnter(a0);
-    if (g_origHudSetMessageRaw) reinterpret_cast<FnScalar2>(g_origHudSetMessageRaw)(a0, a1);
+    uintptr_t fwd = onHudSetMessageEnter(a0);
+    if (g_origHudSetMessageRaw) reinterpret_cast<FnScalar2>(g_origHudSetMessageRaw)(fwd, a1);
 }
 
-void onHudSetHelpMessageEnter(uintptr_t a0, uintptr_t a2) {
+uintptr_t onHudSetHelpMessageEnter(uintptr_t a0, uintptr_t a2) {
     if (!g_loggedFirstHudSetHelpMessage.exchange(true, std::memory_order_relaxed)) {
         MyModLogStep("HOOK_FIRST_CALL", "CHud::SetHelpMessage invoked (text=0x%08x, enc=%s)",
                      static_cast<unsigned>(a0), TextEncodingName(g_encHudSetHelpMessage));
     }
     bool permanent = (a2 & 0xFFu) != 0;
-    dispatchSubtitle(a0, g_encHudSetHelpMessage, permanent ? 6000 : 4000);
+    return interceptGameSubtitle(a0, g_encHudSetHelpMessage, permanent ? 6500 : 4500);
 }
 
 void hookHudSetHelpMessage_2(uintptr_t a0, uintptr_t a1) {
-    onHudSetHelpMessageEnter(a0, 0);
-    if (g_origHudSetHelpMessageRaw) reinterpret_cast<FnScalar2>(g_origHudSetHelpMessageRaw)(a0, a1);
+    uintptr_t fwd = onHudSetHelpMessageEnter(a0, 0);
+    if (g_origHudSetHelpMessageRaw) reinterpret_cast<FnScalar2>(g_origHudSetHelpMessageRaw)(fwd, a1);
 }
 void hookHudSetHelpMessage_3(uintptr_t a0, uintptr_t a1, uintptr_t a2) {
-    onHudSetHelpMessageEnter(a0, a2);
-    if (g_origHudSetHelpMessageRaw) reinterpret_cast<FnScalar3>(g_origHudSetHelpMessageRaw)(a0, a1, a2);
+    uintptr_t fwd = onHudSetHelpMessageEnter(a0, a2);
+    if (g_origHudSetHelpMessageRaw) reinterpret_cast<FnScalar3>(g_origHudSetHelpMessageRaw)(fwd, a1, a2);
 }
 void hookHudSetHelpMessage_4(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    onHudSetHelpMessageEnter(a0, a2);
-    if (g_origHudSetHelpMessageRaw) reinterpret_cast<FnScalar4>(g_origHudSetHelpMessageRaw)(a0, a1, a2, a3);
+    uintptr_t fwd = onHudSetHelpMessageEnter(a0, a2);
+    if (g_origHudSetHelpMessageRaw) reinterpret_cast<FnScalar4>(g_origHudSetHelpMessageRaw)(fwd, a1, a2, a3);
 }
 void hookHudSetHelpMessage_5(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
-    onHudSetHelpMessageEnter(a0, a2);
-    if (g_origHudSetHelpMessageRaw) reinterpret_cast<FnScalar5>(g_origHudSetHelpMessageRaw)(a0, a1, a2, a3, a4);
+    uintptr_t fwd = onHudSetHelpMessageEnter(a0, a2);
+    if (g_origHudSetHelpMessageRaw) reinterpret_cast<FnScalar5>(g_origHudSetHelpMessageRaw)(fwd, a1, a2, a3, a4);
 }
 
 // --- Safe Main-Game-Thread Helpers (called ONLY inside CGame::Process) ---
@@ -513,7 +578,8 @@ void preloadWeaponModels(const int32_t* weaponTypes, size_t count, std::vector<i
         if (modelId <= 0 || modelId > 5000) return;
         if (std::find(outRequestedModels.begin(), outRequestedModels.end(), modelId) == outRequestedModels.end()) {
             outRequestedModels.push_back(modelId);
-            reqModel(modelId, 1); // STREAMING_GAME_REQUIRED (same flag used by WeaponCheat1/2/3 in v1.07)
+            // Flag 2 = STREAMING_MISSION_REQUIRED: guarantees models stay loaded during GiveWeapon/SetAmmo
+            reqModel(modelId, 2);
         }
     };
 
@@ -526,7 +592,7 @@ void preloadWeaponModels(const int32_t* weaponTypes, size_t count, std::vector<i
         addModel(model1);
         addModel(model2);
         // Minigun (33 / model 0x122) also requires minigun2 barrel model (0x126 = 294)
-        if (weaponTypes[i] == 33) {
+        if (weaponTypes[i] == GtAvcOffsets::kWeaponTypeMinigun) {
             addModel(0x126);
         }
     }
@@ -553,40 +619,55 @@ void executeGiveAllWeapons() {
 
     if (!g_symbols.pedGiveWeapon.address || !g_symbols.getWeaponInfo.address ||
         !g_symbols.requestModel.address || !g_symbols.loadAllRequestedModels.address) {
-        if (g_symbols.weaponCheat3.address) {
-            reinterpret_cast<FnVoid0>(g_symbols.weaponCheat3.address)();
-            MyModLogStep("CHEAT_EXEC", "GiveAllWeapons fallback -> called WeaponCheat3()");
+        if (g_symbols.weaponCheat2.address) {
+            reinterpret_cast<FnVoid0>(g_symbols.weaponCheat2.address)();
+            MyModLogStep("CHEAT_EXEC", "GiveAllWeapons fallback -> called WeaponCheat2()");
             return;
         }
         MyModLogStep("CHEAT_EXEC", "GiveAllWeapons skipped: required weapon/streaming symbols missing");
         return;
     }
 
-    // Full top-tier Vice City loadout (1 weapon per slot, matching WeaponCheat2/3 slots)
+    // Full top-tier Vice City loadout (1 weapon per slot, verified against ms_aWeaponNames 0x3a6d0c):
+    // Includes WEAPONTYPE_ROCKETLAUNCHER (ID 30, "3 do ca" / Bazooka) in Slot 7 & Spas-12 (ID 20) in Slot 4.
     static constexpr int32_t kAllWeapons[] = {
-        10, // Katana (slot 1)
-        12, // Grenade (slot 2)
-        18, // Python .357 (slot 3)
-        21, // Spaz 12 Shotgun (slot 4)
-        25, // MP5 (slot 5)
-        26, // M4 (slot 6)
-        33, // Minigun (slot 7)
-        29, // Laser Sniper (slot 8)
+        GtAvcOffsets::kWeaponTypeKatana,         // 10: Katana (slot 1)
+        GtAvcOffsets::kWeaponTypeGrenade,        // 12: Grenade (slot 2)
+        GtAvcOffsets::kWeaponTypePython,         // 18: Python .357 (slot 3)
+        GtAvcOffsets::kWeaponTypeSpas12,         // 20: Spas-12 Shotgun (slot 4)
+        GtAvcOffsets::kWeaponTypeMp5,            // 25: MP5 (slot 5)
+        GtAvcOffsets::kWeaponTypeM4,             // 26: M4 (slot 6)
+        GtAvcOffsets::kWeaponTypeLaserSniper,    // 29: Laser Sniper (slot 8)
+        GtAvcOffsets::kWeaponTypeRocketLauncher, // 30: Rocket Launcher / 3 do ca (slot 7)
     };
     static constexpr size_t kCount = sizeof(kAllWeapons) / sizeof(kAllWeapons[0]);
+
+    int32_t rocketModelId = -1;
+    if (void* rwi = safeGetWeaponInfo(GtAvcOffsets::kWeaponTypeRocketLauncher)) {
+        rocketModelId = *reinterpret_cast<const int32_t*>(
+            reinterpret_cast<const uint8_t*>(rwi) + GtAvcOffsets::kWeaponInfoModelId1);
+    }
 
     std::vector<int32_t> models;
     preloadWeaponModels(kAllWeapons, kCount, models);
 
     auto giveWeapon = reinterpret_cast<FnPedGiveWeapon>(g_symbols.pedGiveWeapon.address);
+    auto setAmmo = g_symbols.pedSetAmmo.address
+                       ? reinterpret_cast<FnPedSetAmmo>(g_symbols.pedSetAmmo.address)
+                       : nullptr;
+
     for (int32_t w : kAllWeapons) {
-        uint32_t ammo = (w == 10) ? 1u : 9999u;
+        uint32_t ammo = (w <= GtAvcOffsets::kWeaponTypeChainsaw) ? 1u : 9999u;
         giveWeapon(ped, w, ammo, true);
+        if (setAmmo && w > GtAvcOffsets::kWeaponTypeChainsaw) {
+            setAmmo(ped, w, 9999u);
+        }
     }
 
     releaseWeaponModels(models);
-    MyModLogStep("CHEAT_EXEC", "GiveAllWeapons OK -> preloaded %zu models & gave %zu weapons",
-                 models.size(), kCount);
+    MyModLogStep("CHEAT_EXEC",
+                 "GiveAllWeapons OK -> preloaded %zu models (RocketLauncher id=%d modelId1=%d) & gave %zu weapons with 9999 ammo",
+                 models.size(), GtAvcOffsets::kWeaponTypeRocketLauncher, rocketModelId, kCount);
 }
 
 void executeSelectWeapon(int32_t weaponType) {
@@ -1317,40 +1398,45 @@ void applyFlyingCarsMod(void* veh) {
     writeClampedSpeed(vehBytes, vx, vy, vz, 3.2f);
 }
 
-void restoreVehicleDamageFlags(void* veh, bool keepProofsForGodMode) {
+void restoreVehicleDamageFlags(void* veh) {
     if (!veh || !isValidPtr(veh, 0x2B0, 4)) return;
     auto* vehBytes = reinterpret_cast<uint8_t*>(veh);
     vehBytes[GtAvcOffsets::kVehicleFlags1FF] |= GtAvcOffsets::kVehicleCanBeDamagedBit;
     vehBytes[GtAvcOffsets::kVehicleFlags201] &= static_cast<uint8_t>(~GtAvcOffsets::kVehicleTyresDontBurstBit);
-    if (!keepProofsForGodMode) {
-        setEntityProofs(vehBytes, false);
-    }
+    vehBytes[GtAvcOffsets::kEntityFlags56] &= static_cast<uint8_t>(~GtAvcOffsets::kProofMask56);
+    vehBytes[GtAvcOffsets::kEntityFlags57] &= static_cast<uint8_t>(~GtAvcOffsets::kProofMask57);
 }
 
-void applyNoVehicleScratchMod(void* veh, bool godModeActive) {
-    bool enabled = g_noVehicleScratch.load(std::memory_order_relaxed);
+void applyNoVehicleScratchMod(void* veh) {
+    bool enabled = g_noVehicleScratch.load(std::memory_order_acquire);
     if (!enabled) {
-        if (g_noScratchWasActive) {
+        if (g_noScratchWasActive || g_lastProtectedVehicle != nullptr) {
+            void* prevVeh = g_lastProtectedVehicle;
+            if (prevVeh != nullptr) {
+                restoreVehicleDamageFlags(prevVeh);
+                g_lastProtectedVehicle = nullptr;
+            }
+            if (veh != nullptr && veh != prevVeh) {
+                restoreVehicleDamageFlags(veh);
+            }
             g_noScratchWasActive = false;
-            if (g_lastScratchProtectedVeh) {
-                restoreVehicleDamageFlags(g_lastScratchProtectedVeh, godModeActive);
-                g_lastScratchProtectedVeh = nullptr;
-            }
-            if (veh) {
-                restoreVehicleDamageFlags(veh, godModeActive);
-            }
+            MyModLogStep("CHEAT_EXEC",
+                         "NoVehicleScratch OFF -> restored bCanBeDamaged(+0x1FF|=0x40), tyres(+0x201&=~0x02), proofs(+0x56/+0x57) on prevVeh=%p curVeh=%p",
+                         prevVeh, veh);
         }
         return;
     }
 
     g_noScratchWasActive = true;
-    if (!veh || !isValidPtr(veh, 0x2C0, 4)) return;
-
-    bool newlyEntered = (veh != g_lastScratchProtectedVeh);
-    if (newlyEntered && g_lastScratchProtectedVeh) {
-        restoreVehicleDamageFlags(g_lastScratchProtectedVeh, godModeActive);
+    if (!veh || !isValidPtr(veh, 0x2C0, 4)) {
+        return;
     }
-    g_lastScratchProtectedVeh = veh;
+
+    bool newlyEntered = (veh != g_lastProtectedVehicle);
+    if (newlyEntered && g_lastProtectedVehicle != nullptr) {
+        restoreVehicleDamageFlags(g_lastProtectedVehicle);
+    }
+    g_lastProtectedVehicle = veh;
 
     auto* vehBytes = reinterpret_cast<uint8_t*>(veh);
     uint32_t vehClass = *reinterpret_cast<uint32_t*>(vehBytes + GtAvcOffsets::kVehicleClass);
@@ -1413,16 +1499,147 @@ void applyNoVehicleScratchMod(void* veh, bool godModeActive) {
     }
 }
 
+// --- Weapon Damage Multiplier (CWeaponInfo::m_nDamage +0x14) & Free Aim (m_nFlags +0x5C) ---
+
+void captureDefaultWeaponInfoIfReady() {
+    if (g_weaponDefaultsCaptured || !g_symbols.getWeaponInfo.address) return;
+
+    // Wait until WEAPON.DAT has been loaded (Colt45 damage > 0) before snapshotting defaults
+    void* coltWi = safeGetWeaponInfo(GtAvcOffsets::kWeaponTypeColt45);
+    if (!coltWi) return;
+    int32_t coltDmg = *reinterpret_cast<const int32_t*>(
+        reinterpret_cast<const uint8_t*>(coltWi) + GtAvcOffsets::kWeaponInfoDamage);
+    if (coltDmg <= 0) return;
+
+    for (size_t w = 0; w < GtAvcOffsets::kMaxWeaponTypes; ++w) {
+        void* wi = safeGetWeaponInfo(static_cast<int32_t>(w));
+        if (!wi) continue;
+        const auto* wiBytes = reinterpret_cast<const uint8_t*>(wi);
+        g_defaultWeaponDamage[w] = *reinterpret_cast<const int32_t*>(wiBytes + GtAvcOffsets::kWeaponInfoDamage);
+        g_defaultWeaponFlags[w] = *reinterpret_cast<const uint32_t*>(wiBytes + GtAvcOffsets::kWeaponInfoFlags);
+    }
+
+    if (g_symbols.cameraUseMouse3rdPerson.address &&
+        isValidPtr(g_symbols.cameraUseMouse3rdPerson.address, 1, 1)) {
+        g_defaultUseMouse3rdPerson = *reinterpret_cast<const uint8_t*>(g_symbols.cameraUseMouse3rdPerson.address);
+        g_capturedMouse3rdPerson = true;
+    }
+
+    g_weaponDefaultsCaptured = true;
+
+    int32_t rocketModel1 = -1;
+    if (void* rwi = safeGetWeaponInfo(GtAvcOffsets::kWeaponTypeRocketLauncher)) {
+        rocketModel1 = *reinterpret_cast<const int32_t*>(
+            reinterpret_cast<const uint8_t*>(rwi) + GtAvcOffsets::kWeaponInfoModelId1);
+    }
+
+    MyModLogStep(
+        "WEAPON_INIT",
+        "Captured CWeaponInfo defaults: Colt45(dmg=%d,flg=0x%x) Python(dmg=%d,flg=0x%x) Spas12(dmg=%d,flg=0x%x) M4(dmg=%d,flg=0x%x) RocketLauncher30(dmg=%d,flg=0x%x,mdl=%d) Minigun33(dmg=%d,flg=0x%x) mouse3rd=%u",
+        g_defaultWeaponDamage[GtAvcOffsets::kWeaponTypeColt45],
+        g_defaultWeaponFlags[GtAvcOffsets::kWeaponTypeColt45],
+        g_defaultWeaponDamage[GtAvcOffsets::kWeaponTypePython],
+        g_defaultWeaponFlags[GtAvcOffsets::kWeaponTypePython],
+        g_defaultWeaponDamage[GtAvcOffsets::kWeaponTypeSpas12],
+        g_defaultWeaponFlags[GtAvcOffsets::kWeaponTypeSpas12],
+        g_defaultWeaponDamage[GtAvcOffsets::kWeaponTypeM4],
+        g_defaultWeaponFlags[GtAvcOffsets::kWeaponTypeM4],
+        g_defaultWeaponDamage[GtAvcOffsets::kWeaponTypeRocketLauncher],
+        g_defaultWeaponFlags[GtAvcOffsets::kWeaponTypeRocketLauncher],
+        rocketModel1,
+        g_defaultWeaponDamage[GtAvcOffsets::kWeaponTypeMinigun],
+        g_defaultWeaponFlags[GtAvcOffsets::kWeaponTypeMinigun],
+        static_cast<unsigned>(g_defaultUseMouse3rdPerson));
+}
+
+void applyWeaponDamageAndFreeAimMods() {
+    captureDefaultWeaponInfoIfReady();
+    if (!g_weaponDefaultsCaptured) return;
+
+    // 1. Per-weapon Damage Multiplier (CWeaponInfo::m_nDamage at +0x14)
+    if (g_weaponDamageDirty.exchange(false, std::memory_order_acq_rel)) {
+        for (size_t w = 0; w < GtAvcOffsets::kMaxWeaponTypes; ++w) {
+            void* wi = safeGetWeaponInfo(static_cast<int32_t>(w));
+            if (!wi) continue;
+            float mult = g_weaponDamageMult[w].load(std::memory_order_relaxed);
+            if (!std::isfinite(mult) || mult < 1.0f) mult = 1.0f;
+
+            int32_t baseDmg = g_defaultWeaponDamage[w];
+            int32_t newDmg = baseDmg;
+            if (baseDmg > 0 && std::fabs(mult - 1.0f) > 0.01f) {
+                double scaled = static_cast<double>(baseDmg) * static_cast<double>(mult);
+                if (scaled > 100000.0) scaled = 100000.0;
+                newDmg = std::max<int32_t>(1, static_cast<int32_t>(std::llround(scaled)));
+            }
+            *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(wi) + GtAvcOffsets::kWeaponInfoDamage) = newDmg;
+        }
+        // Also mirror Rocket Launcher (30) multiplier onto Rocket projectile (16) if base damage > 0
+        float rocketMult = g_weaponDamageMult[GtAvcOffsets::kWeaponTypeRocketLauncher].load(std::memory_order_relaxed);
+        if (void* projWi = safeGetWeaponInfo(GtAvcOffsets::kWeaponTypeRocket)) {
+            int32_t baseProj = g_defaultWeaponDamage[GtAvcOffsets::kWeaponTypeRocket];
+            int32_t newProj = (baseProj > 0 && std::fabs(rocketMult - 1.0f) > 0.01f)
+                                  ? std::clamp<int32_t>(static_cast<int32_t>(std::llround(baseProj * rocketMult)), 1, 100000)
+                                  : baseProj;
+            *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(projWi) + GtAvcOffsets::kWeaponInfoDamage) = newProj;
+        }
+    }
+
+    // 2. Free Aim / Crosshair for ALL firearms (CWeaponInfo::m_nFlags +0x5C + CCamera::m_bUseMouse3rdPerson)
+    bool freeAim = g_freeAimAllWeapons.load(std::memory_order_acquire);
+    if (freeAim) {
+        constexpr uint32_t kFreeAimAddMask =
+            GtAvcOffsets::kWeaponFlagCanAim | GtAvcOffsets::kWeaponFlagCanAimWithArm;
+        for (int32_t w = GtAvcOffsets::kWeaponTypeGrenade; w <= GtAvcOffsets::kWeaponTypeMinigun; ++w) {
+            void* wi = safeGetWeaponInfo(w);
+            if (!wi) continue;
+            uint32_t desiredFlags = g_defaultWeaponFlags[w] | kFreeAimAddMask;
+            auto* flagsPtr = reinterpret_cast<uint32_t*>(
+                reinterpret_cast<uint8_t*>(wi) + GtAvcOffsets::kWeaponInfoFlags);
+            if (*flagsPtr != desiredFlags) {
+                *flagsPtr = desiredFlags;
+            }
+        }
+        if (g_symbols.cameraUseMouse3rdPerson.address &&
+            isValidPtr(g_symbols.cameraUseMouse3rdPerson.address, 1, 1)) {
+            *reinterpret_cast<uint8_t*>(g_symbols.cameraUseMouse3rdPerson.address) = 1u;
+        }
+        if (!g_freeAimWasActive) {
+            g_freeAimWasActive = true;
+            MyModLogStep("CHEAT_EXEC",
+                         "FreeAimAllWeapons ON -> set m_nFlags(+0x5C)|=0x%x for weapons 12..33 & CCamera::m_bUseMouse3rdPerson=1",
+                         kFreeAimAddMask);
+        }
+    } else if (g_freeAimWasActive) {
+        for (size_t w = 0; w < GtAvcOffsets::kMaxWeaponTypes; ++w) {
+            void* wi = safeGetWeaponInfo(static_cast<int32_t>(w));
+            if (!wi) continue;
+            *reinterpret_cast<uint32_t*>(
+                reinterpret_cast<uint8_t*>(wi) + GtAvcOffsets::kWeaponInfoFlags) = g_defaultWeaponFlags[w];
+        }
+        if (g_capturedMouse3rdPerson && g_symbols.cameraUseMouse3rdPerson.address &&
+            isValidPtr(g_symbols.cameraUseMouse3rdPerson.address, 1, 1)) {
+            *reinterpret_cast<uint8_t*>(g_symbols.cameraUseMouse3rdPerson.address) = g_defaultUseMouse3rdPerson;
+        }
+        g_freeAimWasActive = false;
+        MyModLogStep("CHEAT_EXEC",
+                     "FreeAimAllWeapons OFF -> restored default m_nFlags[0..36] & CCamera::m_bUseMouse3rdPerson=%u",
+                     static_cast<unsigned>(g_defaultUseMouse3rdPerson));
+    }
+}
+
 void applyContinuousCheats() {
-    bool god = g_godMode.load(std::memory_order_relaxed);
-    bool infAmmo = g_infiniteAmmo.load(std::memory_order_relaxed);
-    bool neverWanted = g_neverWanted.load(std::memory_order_relaxed);
+    // Always run weapon defaults capture / damage / free-aim sync safely on Main Game Thread
+    applyWeaponDamageAndFreeAimMods();
+
+    bool god = g_godMode.load(std::memory_order_acquire);
+    bool infAmmo = g_infiniteAmmo.load(std::memory_order_acquire);
+    bool neverWanted = g_neverWanted.load(std::memory_order_acquire);
     bool needDisableGod = (!god && g_godModeWasActive);
-    bool vehSpeed = g_vehicleSpeedEnabled.load(std::memory_order_relaxed);
-    bool flying = g_flyingCarsEnabled.load(std::memory_order_relaxed);
+    bool vehSpeed = g_vehicleSpeedEnabled.load(std::memory_order_acquire);
+    bool flying = g_flyingCarsEnabled.load(std::memory_order_acquire);
     bool needDisableFlying = (!flying && g_flyingWasActive);
-    bool noScratch = g_noVehicleScratch.load(std::memory_order_relaxed);
-    bool needDisableNoScratch = (!noScratch && g_noScratchWasActive);
+    bool noScratch = g_noVehicleScratch.load(std::memory_order_acquire);
+    bool needDisableNoScratch = (!noScratch && (g_noScratchWasActive || g_lastProtectedVehicle != nullptr));
 
     if (!god && !infAmmo && !neverWanted && !needDisableGod &&
         !vehSpeed && !flying && !needDisableFlying && !noScratch && !needDisableNoScratch) {
@@ -1432,9 +1649,9 @@ void applyContinuousCheats() {
     void* ped = safeFindPlayerPed();
     void* veh = ped ? safeFindPlayerVehicle() : nullptr;
 
-    // Apply vehicle continuous mods (safe even if ped is temporarily transitioning)
+    // Apply vehicle continuous mods (completely independent from CPed God Mode!)
     if (vehSpeed || flying || needDisableFlying || noScratch || needDisableNoScratch) {
-        applyNoVehicleScratchMod(veh, god);
+        applyNoVehicleScratchMod(veh);
         applyVehicleSpeedMod(veh);
         applyFlyingCarsMod(veh);
     }
@@ -1442,6 +1659,7 @@ void applyContinuousCheats() {
     if (!ped) return;
     auto* pedBytes = reinterpret_cast<uint8_t*>(ped);
 
+    // God Mode ONLY protects CPed (character), NEVER modifies CVehicle damage/proof flags!
     if (god) {
         g_godModeWasActive = true;
 
@@ -1463,21 +1681,9 @@ void applyContinuousCheats() {
             *armour = targetArmour;
         }
         setEntityProofs(pedBytes, true);
-
-        if (veh) {
-            auto* vehBytes = reinterpret_cast<uint8_t*>(veh);
-            auto* vehHealth = reinterpret_cast<float*>(vehBytes + GtAvcOffsets::kVehicleHealth);
-            if (std::isfinite(*vehHealth) && *vehHealth > 0.0f && *vehHealth < 1000.0f) {
-                *vehHealth = 1000.0f;
-            }
-            setEntityProofs(vehBytes, true);
-        }
     } else if (needDisableGod) {
         g_godModeWasActive = false;
         setEntityProofs(pedBytes, false);
-        if (veh && !noScratch) {
-            setEntityProofs(reinterpret_cast<uint8_t*>(veh), false);
-        }
     }
 
     if (infAmmo) {
@@ -1714,7 +1920,7 @@ void InstallGtAvcHooks() {
         }
     }
 
-    // 2. Read-only subtitle hooks (NEVER hook CWeapon/CParticle/DMAudio/CCamera/CPlayerPed!)
+    // 2. Subtitle hooks (translate to Vietnamese & suppress original English layer when enabled)
     tryHookSubtitleSymbol(
         g_symbols.messagesAddMessage, g_encAddMessage, &g_origAddMessageRaw,
         nullptr, nullptr,
@@ -1728,6 +1934,13 @@ void InstallGtAvcHooks() {
         reinterpret_cast<void*>(hookAddMessageJumpQ_3),
         reinterpret_cast<void*>(hookAddMessageJumpQ_4),
         reinterpret_cast<void*>(hookAddMessageJumpQ_5));
+
+    tryHookSubtitleSymbol(
+        g_symbols.messagesAddBigMessage, g_encAddBigMessage, &g_origAddBigMessageRaw,
+        nullptr, nullptr,
+        reinterpret_cast<void*>(hookAddBigMessage_3),
+        reinterpret_cast<void*>(hookAddBigMessage_4),
+        reinterpret_cast<void*>(hookAddBigMessage_5));
 
     tryHookSubtitleSymbol(
         g_symbols.hudSetMessage, g_encHudSetMessage, &g_origHudSetMessageRaw,
@@ -1840,7 +2053,7 @@ void ModSetFlyingSpeedMultiplier(float multiplier) {
 }
 
 void ModSetNoVehicleScratch(bool enabled) {
-    g_noVehicleScratch.store(enabled, std::memory_order_relaxed);
+    g_noVehicleScratch.store(enabled, std::memory_order_release);
     MyModLogStep("CHEAT_EXEC", "NoVehicleScratch = %s", enabled ? "ON" : "OFF");
 }
 
@@ -1860,3 +2073,57 @@ void ModSetOutfit(const char* outfitName) {
     MyModLogStep("UI_CMD", "Queued SetOutfit('%s')", outfitName);
     enqueueTextAction(ActionType::SetOutfit, outfitName);
 }
+
+void ModSetWeaponDamageMultiplier(int32_t weaponType, float multiplier) {
+    if (weaponType < 0 || static_cast<size_t>(weaponType) >= GtAvcOffsets::kMaxWeaponTypes) return;
+    if (!std::isfinite(multiplier)) return;
+    multiplier = std::clamp(multiplier, 1.0f, 10.0f);
+    g_weaponDamageMult[weaponType].store(multiplier, std::memory_order_relaxed);
+    g_weaponDamageDirty.store(true, std::memory_order_release);
+    MyModLogStep("CHEAT_EXEC", "WeaponDamageMultiplier[type=%d] = %.1fx", weaponType, multiplier);
+}
+
+float ModGetWeaponDamageMultiplier(int32_t weaponType) {
+    if (weaponType < 0 || static_cast<size_t>(weaponType) >= GtAvcOffsets::kMaxWeaponTypes) {
+        return 1.0f;
+    }
+    return g_weaponDamageMult[weaponType].load(std::memory_order_relaxed);
+}
+
+void ModResetWeaponDamage(int32_t weaponType) {
+    ModSetWeaponDamageMultiplier(weaponType, 1.0f);
+}
+
+void ModResetAllWeaponDamage() {
+    for (size_t i = 0; i < GtAvcOffsets::kMaxWeaponTypes; ++i) {
+        g_weaponDamageMult[i].store(1.0f, std::memory_order_relaxed);
+    }
+    g_weaponDamageDirty.store(true, std::memory_order_release);
+    MyModLogStep("CHEAT_EXEC", "WeaponDamageMultiplier ALL reset to 1.0x");
+}
+
+void ModSetFreeAimAllWeapons(bool enabled) {
+    g_freeAimAllWeapons.store(enabled, std::memory_order_release);
+    MyModLogStep("CHEAT_EXEC", "FreeAimAllWeapons = %s", enabled ? "ON" : "OFF");
+}
+
+void ModSetVietnameseSubtitles(bool enabled) {
+    g_vietnameseSubEnabled.store(enabled, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_subMutex);
+        g_lastSubtitle.clear();
+    }
+    if (!enabled) {
+        OverlayClearSubtitle();
+    }
+    MyModLogStep("CHEAT_EXEC", "VietnameseSubtitles = %s", enabled ? "ON" : "OFF");
+}
+
+bool ModGetGodMode() { return g_godMode.load(std::memory_order_acquire); }
+bool ModGetInfiniteAmmo() { return g_infiniteAmmo.load(std::memory_order_acquire); }
+bool ModGetNeverWanted() { return g_neverWanted.load(std::memory_order_acquire); }
+bool ModGetVehicleSpeedEnabled() { return g_vehicleSpeedEnabled.load(std::memory_order_acquire); }
+bool ModGetFlyingCarsEnabled() { return g_flyingCarsEnabled.load(std::memory_order_acquire); }
+bool ModGetNoVehicleScratch() { return g_noVehicleScratch.load(std::memory_order_acquire); }
+bool ModGetFreeAimAllWeapons() { return g_freeAimAllWeapons.load(std::memory_order_acquire); }
+bool ModGetVietnameseSubtitles() { return g_vietnameseSubEnabled.load(std::memory_order_acquire); }

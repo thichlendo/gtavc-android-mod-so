@@ -641,6 +641,10 @@ bool InitGtAvcSymbols() {
         {"_ZN11CWeaponInfo13GetWeaponInfoE11eWeaponType"},
         {"_ZN11CWeaponInfo13GetWeaponInfoE"});
 
+    resolveSymbol(g_symbols.cameraUseMouse3rdPerson, "CCamera::m_bUseMouse3rdPerson", false, handle, scan,
+        {"_ZN7CCamera20m_bUseMouse3rdPersonE"},
+        {"_ZN7CCamera20m_bUseMouse3rdPersonE"});
+
     resolveSymbol(g_symbols.modelInfoPtrs, "CModelInfo::ms_modelInfoPtrs", false, handle, scan,
         {"_ZN10CModelInfo16ms_modelInfoPtrsE"},
         {"_ZN10CModelInfo16ms_modelInfoPtrsE"});
@@ -881,6 +885,7 @@ void DumpGtAvcSymbolsLog() {
         &g_symbols.pedDress,
         &g_symbols.changePlayerModel,
         &g_symbols.getWeaponInfo,
+        &g_symbols.cameraUseMouse3rdPerson,
         &g_symbols.modelInfoPtrs,
         &g_symbols.requestModel,
         &g_symbols.requestSpecialModel,
@@ -1015,16 +1020,30 @@ void DumpGtAvcSymbolsLog() {
                 static_cast<unsigned>(GtAvcOffsets::kAutoNumContactWheels),
                 static_cast<unsigned>(GtAvcOffsets::kBikeWheelStatus),
                 static_cast<unsigned>(GtAvcOffsets::kBikeLeanInput));
-    MyModLogRaw("  CPed Models/Outfits: modelIdx=+0x%x, m_pWeaponModel=+0x%x, m_animGroup=+0x%x, m_ePedState=+0x%x, minigunBarrel=+0x%x | CWeaponInfo: clip=+0x%x, model1=+0x%x, model2=+0x%x, slot=+0x%x",
+    MyModLogRaw("  CPed Models/Outfits: modelIdx=+0x%x, m_pWeaponModel=+0x%x, m_animGroup=+0x%x, m_ePedState=+0x%x, minigunBarrel=+0x%x",
                 static_cast<unsigned>(GtAvcOffsets::kEntityModelIndex),
                 static_cast<unsigned>(GtAvcOffsets::kPedWeaponModel),
                 static_cast<unsigned>(GtAvcOffsets::kPedAnimGroup),
                 static_cast<unsigned>(GtAvcOffsets::kPedState),
-                static_cast<unsigned>(GtAvcOffsets::kPlayerPedMinigunBarrel),
+                static_cast<unsigned>(GtAvcOffsets::kPlayerPedMinigunBarrel));
+    MyModLogRaw("  CWeaponInfo (sizeof=0x%x, count=%zu): fireType=+0x%x, clip=+0x%x, m_nDamage=+0x%x, model1=+0x%x, model2=+0x%x, m_nFlags=+0x%x (CANAIM=0x%x, WITHARM=0x%x), slot=+0x%x",
+                static_cast<unsigned>(GtAvcOffsets::kWeaponInfoSize),
+                GtAvcOffsets::kMaxWeaponTypes,
+                static_cast<unsigned>(GtAvcOffsets::kWeaponInfoFireType),
                 static_cast<unsigned>(GtAvcOffsets::kWeaponInfoClipSize),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponInfoDamage),
                 static_cast<unsigned>(GtAvcOffsets::kWeaponInfoModelId1),
                 static_cast<unsigned>(GtAvcOffsets::kWeaponInfoModelId2),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponInfoFlags),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponFlagCanAim),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponFlagCanAimWithArm),
                 static_cast<unsigned>(GtAvcOffsets::kWeaponInfoSlot));
+    MyModLogRaw("  Verified eWeaponType IDs (ms_aWeaponNames 0x3a6d0c): Spas12=%d, RocketLauncher(3DoCa)=%d, FlameThrower=%d, M60=%d, Minigun=%d",
+                GtAvcOffsets::kWeaponTypeSpas12,
+                GtAvcOffsets::kWeaponTypeRocketLauncher,
+                GtAvcOffsets::kWeaponTypeFlameThrower,
+                GtAvcOffsets::kWeaponTypeM60,
+                GtAvcOffsets::kWeaponTypeMinigun);
     MyModLogRaw("  Verified v1.07 Outfits (.rodata 0x32d6e4..0x32d734): player, player2, player3, player4, player5, player6, player7, player8, player9, play10, play11 (+ play12)");
     MyModLogRaw("  Verified v1.07 Special Characters (.rodata 0x32a34c..0x32a394): igbuddy, igcandy, igken, ighlary, igjezz, igphil, igsonny, igmerc, igdick, igdiaz");
     MyModLogRaw("------------------------------------------------------------");

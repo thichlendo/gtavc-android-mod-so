@@ -42,6 +42,7 @@ add_library(MyMod SHARED
     third_party/substrate/SubstrateHook.cpp
     src/mymod_logger.cpp
     src/gtavc_symbols.cpp
+    src/gtavc_vi_translator.cpp
     src/gtavc_mods.cpp
     src/overlay_jni.cpp
     src/main.cpp
