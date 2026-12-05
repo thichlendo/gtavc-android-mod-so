@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
@@ -48,6 +49,14 @@ public class OverlayManager {
     public static native void nativePassMission();
     public static native void nativeSetTimeScale(float scale);
     public static native void nativeSelectWeapon(int weaponId);
+    public static native void nativeLogStep(String msg);
+
+    private static void safeLog(String msg) {
+        try {
+            nativeLogStep(msg);
+        } catch (Throwable ignored) {
+        }
+    }
 
     private static volatile OverlayManager sInstance;
 
@@ -58,7 +67,7 @@ public class OverlayManager {
     private View mMenuContainer;
     private WeaponWheelView mWheelView;
     private TextToSpeech mTts;
-    private boolean mTtsReady = false;
+    private volatile boolean mTtsReady = false;
 
     private boolean mSubtitleEnabled = true;
     private boolean mTtsEnabled = true;
@@ -78,8 +87,11 @@ public class OverlayManager {
     private final Runnable mHideSubtitleTask = new Runnable() {
         @Override
         public void run() {
-            if (mSubtitleView != null) {
-                mSubtitleView.setVisibility(View.GONE);
+            try {
+                if (mSubtitleView != null) {
+                    mSubtitleView.setVisibility(View.GONE);
+                }
+            } catch (Throwable ignored) {
             }
         }
     };
@@ -87,11 +99,15 @@ public class OverlayManager {
     private final Runnable mActivateWheelTask = new Runnable() {
         @Override
         public void run() {
-            if (mPendingWheelHold && !mMenuVisible) {
-                mWheelActive = true;
-                mWheelView.resetSelection();
-                mWheelView.setVisibility(View.VISIBLE);
-                nativeSetTimeScale(0.25f);
+            try {
+                if (mPendingWheelHold && !mMenuVisible && mWheelView != null) {
+                    mWheelActive = true;
+                    mWheelView.resetSelection();
+                    mWheelView.setVisibility(View.VISIBLE);
+                    nativeSetTimeScale(0.25f);
+                }
+            } catch (Throwable t) {
+                safeLog("activateWheel error: " + t);
             }
         }
     };
@@ -100,30 +116,67 @@ public class OverlayManager {
         mActivity = activity;
     }
 
-    public static void attach(final Activity activity) {
-        if (activity == null) return;
-        activity.runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (sInstance != null && sInstance.mActivity == activity) {
-                    return;
-                }
-                OverlayManager mgr = new OverlayManager(activity);
-                mgr.initUi();
-                sInstance = mgr;
+    private static boolean isActivityDead(Activity activity) {
+        if (activity == null || activity.isFinishing()) return true;
+        if (Build.VERSION.SDK_INT >= 17) {
+            try {
+                if (activity.isDestroyed()) return true;
+            } catch (Throwable ignored) {
             }
-        });
+        }
+        return false;
+    }
+
+    public static void attach(final Activity activity) {
+        try {
+            if (isActivityDead(activity)) {
+                safeLog("attach() skipped: activity null/finishing/destroyed");
+                return;
+            }
+            safeLog("attach() posting initUi onto Activity.runOnUiThread (" + activity.getClass().getName() + ")");
+            activity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        safeLog("runOnUiThread entered (thread=" + Thread.currentThread().getName() + ")");
+                        if (isActivityDead(activity)) {
+                            safeLog("runOnUiThread aborted: activity finishing/destroyed");
+                            return;
+                        }
+                        if (sInstance != null && sInstance.mActivity == activity) {
+                            safeLog("runOnUiThread skipped: already attached to this Activity");
+                            return;
+                        }
+                        OverlayManager mgr = new OverlayManager(activity);
+                        mgr.initUi();
+                        sInstance = mgr;
+                        safeLog("OverlayManager UI attached successfully on main thread");
+                    } catch (Throwable t) {
+                        safeLog("runOnUiThread initUi EXCEPTION: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            safeLog("attach() EXCEPTION: " + t);
+        }
     }
 
     public static void showSubtitle(final String text, final int durationMs) {
-        final OverlayManager mgr = sInstance;
-        if (mgr == null || text == null || text.isEmpty()) return;
-        mgr.mHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                mgr.handleSubtitle(text, durationMs);
-            }
-        });
+        try {
+            final OverlayManager mgr = sInstance;
+            if (mgr == null || text == null || text.isEmpty()) return;
+            mgr.mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        mgr.handleSubtitle(text, durationMs);
+                    } catch (Throwable t) {
+                        safeLog("handleSubtitle EXCEPTION: " + t);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
     }
 
     private int dp(int value) {
@@ -133,9 +186,16 @@ public class OverlayManager {
 
     private void initUi() {
         Window window = mActivity.getWindow();
-        if (window == null) return;
-        ViewGroup decor = (ViewGroup) window.getDecorView();
-        if (decor == null) return;
+        if (window == null) {
+            safeLog("initUi aborted: window is null");
+            return;
+        }
+        View rawDecor = window.getDecorView();
+        if (!(rawDecor instanceof ViewGroup)) {
+            safeLog("initUi aborted: decorView is not ViewGroup");
+            return;
+        }
+        ViewGroup decor = (ViewGroup) rawDecor;
 
         // 1. Transparent FrameLayout root (non-blocking when menu & wheel are hidden)
         mRootOverlay = new FrameLayout(mActivity);
@@ -183,44 +243,88 @@ public class OverlayManager {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 5. Initialize Vietnamese TextToSpeech
-        mTts = new TextToSpeech(mActivity.getApplicationContext(), new TextToSpeech.OnInitListener() {
+        // 5. Defer Vietnamese TextToSpeech initialization safely on the Android Main Thread
+        mHandler.postDelayed(new Runnable() {
             @Override
-            public void onInit(int status) {
-                if (status == TextToSpeech.SUCCESS && mTts != null) {
-                    int res = mTts.setLanguage(new Locale("vi", "VN"));
-                    mTtsReady = (res != TextToSpeech.LANG_MISSING_DATA &&
-                                 res != TextToSpeech.LANG_NOT_SUPPORTED);
-                    mTts.setSpeechRate(1.05f);
-                }
+            public void run() {
+                initTextToSpeechOnUiThread();
             }
-        });
+        }, 1500);
 
         // 6. Install non-blocking Window.Callback observer for 4-tap & weapon wheel
-        final Window.Callback origCallback = window.getCallback();
-        if (origCallback != null) {
-            window.setCallback(new TouchObserverCallback(origCallback));
+        try {
+            final Window.Callback origCallback = window.getCallback();
+            if (origCallback != null) {
+                window.setCallback(new TouchObserverCallback(origCallback));
+            }
+        } catch (Throwable t) {
+            safeLog("setCallback EXCEPTION: " + t);
         }
 
         handleSubtitle("MyMod GTA:VC đã sẵn sàng! Chạm nhanh 4 lần để mở Menu Mod.", 4500);
     }
 
-    private void handleSubtitle(String text, int durationMs) {
-        if (mSubtitleEnabled && mSubtitleView != null) {
-            mSubtitleView.setText(text);
-            mSubtitleView.setVisibility(View.VISIBLE);
-            mHandler.removeCallbacks(mHideSubtitleTask);
-            mHandler.postDelayed(mHideSubtitleTask, Math.max(2000, durationMs));
+    private void initTextToSpeechOnUiThread() {
+        try {
+            if (isActivityDead(mActivity)) return;
+            Context appCtx = mActivity.getApplicationContext();
+            if (appCtx == null) appCtx = mActivity;
+            safeLog("Initializing TextToSpeech on main thread...");
+            mTts = new TextToSpeech(appCtx, new TextToSpeech.OnInitListener() {
+                @Override
+                public void onInit(int status) {
+                    try {
+                        if (status == TextToSpeech.SUCCESS && mTts != null) {
+                            int res = mTts.setLanguage(new Locale("vi", "VN"));
+                            mTtsReady = (res != TextToSpeech.LANG_MISSING_DATA &&
+                                         res != TextToSpeech.LANG_NOT_SUPPORTED);
+                            mTts.setSpeechRate(1.05f);
+                            safeLog("TextToSpeech onInit SUCCESS (vi-VN ready=" + mTtsReady + ", res=" + res + ")");
+                        } else {
+                            mTtsReady = false;
+                            safeLog("TextToSpeech onInit status=" + status);
+                        }
+                    } catch (Throwable t) {
+                        mTtsReady = false;
+                        safeLog("TextToSpeech onInit EXCEPTION: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            mTtsReady = false;
+            mTts = null;
+            safeLog("TextToSpeech constructor EXCEPTION: " + t);
         }
-        if (mTtsEnabled && mTtsReady && mTts != null) {
-            mTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "gtavc_sub");
+    }
+
+    private void handleSubtitle(String text, int durationMs) {
+        try {
+            if (mSubtitleEnabled && mSubtitleView != null) {
+                mSubtitleView.setText(text);
+                mSubtitleView.setVisibility(View.VISIBLE);
+                mHandler.removeCallbacks(mHideSubtitleTask);
+                mHandler.postDelayed(mHideSubtitleTask, Math.max(2000, durationMs));
+            }
+            if (mTtsEnabled && mTtsReady && mTts != null) {
+                try {
+                    mTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "gtavc_sub");
+                } catch (Throwable t) {
+                    safeLog("TextToSpeech speak EXCEPTION: " + t);
+                }
+            }
+        } catch (Throwable t) {
+            safeLog("handleSubtitle inner EXCEPTION: " + t);
         }
     }
 
     private void toggleMenu() {
-        mMenuVisible = !mMenuVisible;
-        if (mMenuContainer != null) {
-            mMenuContainer.setVisibility(mMenuVisible ? View.VISIBLE : View.GONE);
+        try {
+            mMenuVisible = !mMenuVisible;
+            if (mMenuContainer != null) {
+                mMenuContainer.setVisibility(mMenuVisible ? View.VISIBLE : View.GONE);
+            }
+        } catch (Throwable t) {
+            safeLog("toggleMenu EXCEPTION: " + t);
         }
     }
 
@@ -296,14 +400,14 @@ public class OverlayManager {
         addCustomBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                String txt = moneyInput.getText().toString().trim();
-                if (!txt.isEmpty()) {
-                    try {
+                try {
+                    String txt = moneyInput.getText().toString().trim();
+                    if (!txt.isEmpty()) {
                         int val = Integer.parseInt(txt);
                         nativeAddMoney(val);
                         Toast.makeText(mActivity, "Đã cộng +" + val + "$", Toast.LENGTH_SHORT).show();
-                    } catch (NumberFormatException ignored) {
                     }
+                } catch (Throwable ignored) {
                 }
             }
         });
@@ -316,8 +420,11 @@ public class OverlayManager {
         add10kBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                nativeAddMoney(10000);
-                Toast.makeText(mActivity, "Đã cộng +10.000$", Toast.LENGTH_SHORT).show();
+                try {
+                    nativeAddMoney(10000);
+                    Toast.makeText(mActivity, "Đã cộng +10.000$", Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {
+                }
             }
         });
         moneyRow.addView(add10kBtn);
@@ -330,7 +437,10 @@ public class OverlayManager {
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
                     public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        nativeSetGodMode(isChecked);
+                        try {
+                            nativeSetGodMode(isChecked);
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }));
 
@@ -338,7 +448,10 @@ public class OverlayManager {
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
                     public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        nativeSetInfiniteAmmo(isChecked);
+                        try {
+                            nativeSetInfiniteAmmo(isChecked);
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }));
 
@@ -346,9 +459,12 @@ public class OverlayManager {
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
                     public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        mSubtitleEnabled = isChecked;
-                        if (!isChecked && mSubtitleView != null) {
-                            mSubtitleView.setVisibility(View.GONE);
+                        try {
+                            mSubtitleEnabled = isChecked;
+                            if (!isChecked && mSubtitleView != null) {
+                                mSubtitleView.setVisibility(View.GONE);
+                            }
+                        } catch (Throwable ignored) {
                         }
                     }
                 }));
@@ -357,9 +473,12 @@ public class OverlayManager {
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
                     public void onCheckedChanged(CompoundButton b, boolean isChecked) {
-                        mTtsEnabled = isChecked;
-                        if (!isChecked && mTts != null) {
-                            mTts.stop();
+                        try {
+                            mTtsEnabled = isChecked;
+                            if (!isChecked && mTts != null) {
+                                mTts.stop();
+                            }
+                        } catch (Throwable ignored) {
                         }
                     }
                 }));
@@ -373,8 +492,11 @@ public class OverlayManager {
         allWeaponsBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                nativeGiveAllWeapons();
-                Toast.makeText(mActivity, "Đã cấp đầy đủ vũ khí!", Toast.LENGTH_SHORT).show();
+                try {
+                    nativeGiveAllWeapons();
+                    Toast.makeText(mActivity, "Đã cấp đầy đủ vũ khí!", Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {
+                }
             }
         });
         LinearLayout.LayoutParams halfLp = new LinearLayout.LayoutParams(
@@ -386,7 +508,10 @@ public class OverlayManager {
         passMissionBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                nativePassMission();
+                try {
+                    nativePassMission();
+                } catch (Throwable ignored) {
+                }
             }
         });
         LinearLayout.LayoutParams halfLp2 = new LinearLayout.LayoutParams(
@@ -650,10 +775,13 @@ public class OverlayManager {
                 btn.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        nativeSpawnVehicle(entry.id);
-                        Toast.makeText(mActivity, "Đang gọi xe: " + entry.name + " (" + entry.id + ")",
-                                Toast.LENGTH_SHORT).show();
-                        toggleMenu();
+                        try {
+                            nativeSpawnVehicle(entry.id);
+                            Toast.makeText(mActivity, "Đang gọi xe: " + entry.name + " (" + entry.id + ")",
+                                    Toast.LENGTH_SHORT).show();
+                            toggleMenu();
+                        } catch (Throwable ignored) {
+                        }
                     }
                 });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -769,80 +897,88 @@ public class OverlayManager {
 
         @Override
         public boolean dispatchTouchEvent(MotionEvent event) {
-            int action = event.getActionMasked();
-            float x = event.getRawX();
-            float y = event.getRawY();
+            try {
+                int action = event.getActionMasked();
+                float x = event.getRawX();
+                float y = event.getRawY();
 
-            // 1. If Weapon Wheel is active, consume drag & release
-            if (mWheelActive) {
-                if (action == MotionEvent.ACTION_MOVE) {
-                    mWheelView.updateTouch(x, y);
-                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                    mPendingWheelHold = false;
-                    mHandler.removeCallbacks(mActivateWheelTask);
-                    int weaponId = mWheelView.getSelectedWeaponId();
-                    mWheelView.setVisibility(View.GONE);
-                    mWheelActive = false;
-                    nativeSelectWeapon(weaponId);
-                    nativeSetTimeScale(1.0f);
+                // 1. If Weapon Wheel is active, consume drag & release
+                if (mWheelActive && mWheelView != null) {
+                    if (action == MotionEvent.ACTION_MOVE) {
+                        mWheelView.updateTouch(x, y);
+                    } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                        mPendingWheelHold = false;
+                        mHandler.removeCallbacks(mActivateWheelTask);
+                        int weaponId = mWheelView.getSelectedWeaponId();
+                        mWheelView.setVisibility(View.GONE);
+                        mWheelActive = false;
+                        try {
+                            nativeSelectWeapon(weaponId);
+                            nativeSetTimeScale(1.0f);
+                        } catch (Throwable t) {
+                            safeLog("weaponWheel native EXCEPTION: " + t);
+                        }
+                    }
+                    return true;
                 }
-                return true;
-            }
 
-            // 2. Detect top-right long-press (>200ms) to open Weapon Wheel when menu is closed
-            if (!mMenuVisible) {
-                int screenW = mActivity.getResources().getDisplayMetrics().widthPixels;
-                int screenH = mActivity.getResources().getDisplayMetrics().heightPixels;
+                // 2. Detect top-right long-press (>200ms) to open Weapon Wheel when menu is closed
+                if (!mMenuVisible) {
+                    int screenW = mActivity.getResources().getDisplayMetrics().widthPixels;
+                    int screenH = mActivity.getResources().getDisplayMetrics().heightPixels;
+                    if (action == MotionEvent.ACTION_DOWN && event.getPointerCount() == 1) {
+                        if (x > screenW * 0.78f && y < screenH * 0.25f) {
+                            mPendingWheelHold = true;
+                            mHoldStartX = x;
+                            mHoldStartY = y;
+                            mHandler.removeCallbacks(mActivateWheelTask);
+                            mHandler.postDelayed(mActivateWheelTask, 200);
+                        }
+                    } else if (action == MotionEvent.ACTION_MOVE && mPendingWheelHold) {
+                        float dx = x - mHoldStartX;
+                        float dy = y - mHoldStartY;
+                        if (dx * dx + dy * dy > dp(32) * dp(32)) {
+                            mPendingWheelHold = false;
+                            mHandler.removeCallbacks(mActivateWheelTask);
+                        }
+                    } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+                            || action == MotionEvent.ACTION_POINTER_DOWN) {
+                        mPendingWheelHold = false;
+                        mHandler.removeCallbacks(mActivateWheelTask);
+                    }
+                }
+
+                // 3. Detect 4 consecutive single-finger taps within 600ms to toggle Mod Menu
                 if (action == MotionEvent.ACTION_DOWN && event.getPointerCount() == 1) {
-                    if (x > screenW * 0.78f && y < screenH * 0.25f) {
-                        mPendingWheelHold = true;
-                        mHoldStartX = x;
-                        mHoldStartY = y;
-                        mHandler.removeCallbacks(mActivateWheelTask);
-                        mHandler.postDelayed(mActivateWheelTask, 200);
+                    long now = android.os.SystemClock.uptimeMillis();
+                    float maxDist = dp(120);
+                    if (mTapCount > 0) {
+                        float dx = x - mLastTapX;
+                        float dy = y - mLastTapY;
+                        if (now - mTapTimes[0] > 600 || (dx * dx + dy * dy) > maxDist * maxDist) {
+                            mTapCount = 0;
+                        }
                     }
-                } else if (action == MotionEvent.ACTION_MOVE && mPendingWheelHold) {
-                    float dx = x - mHoldStartX;
-                    float dy = y - mHoldStartY;
-                    if (dx * dx + dy * dy > dp(32) * dp(32)) {
-                        mPendingWheelHold = false;
-                        mHandler.removeCallbacks(mActivateWheelTask);
-                    }
-                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
-                        || action == MotionEvent.ACTION_POINTER_DOWN) {
-                    mPendingWheelHold = false;
-                    mHandler.removeCallbacks(mActivateWheelTask);
-                }
-            }
+                    mTapTimes[mTapCount++] = now;
+                    mLastTapX = x;
+                    mLastTapY = y;
 
-            // 3. Detect 4 consecutive single-finger taps within 600ms to toggle Mod Menu
-            if (action == MotionEvent.ACTION_DOWN && event.getPointerCount() == 1) {
-                long now = android.os.SystemClock.uptimeMillis();
-                float maxDist = dp(120);
-                if (mTapCount > 0) {
-                    float dx = x - mLastTapX;
-                    float dy = y - mLastTapY;
-                    if (now - mTapTimes[0] > 600 || (dx * dx + dy * dy) > maxDist * maxDist) {
+                    if (mTapCount >= 4) {
+                        if (mTapTimes[3] - mTapTimes[0] <= 600) {
+                            mTapCount = 0;
+                            mPendingWheelHold = false;
+                            mHandler.removeCallbacks(mActivateWheelTask);
+                            toggleMenu();
+                            return true;
+                        }
                         mTapCount = 0;
                     }
                 }
-                mTapTimes[mTapCount++] = now;
-                mLastTapX = x;
-                mLastTapY = y;
-
-                if (mTapCount >= 4) {
-                    if (mTapTimes[3] - mTapTimes[0] <= 600) {
-                        mTapCount = 0;
-                        mPendingWheelHold = false;
-                        mHandler.removeCallbacks(mActivateWheelTask);
-                        toggleMenu();
-                        return true;
-                    }
-                    mTapCount = 0;
-                }
+            } catch (Throwable t) {
+                safeLog("dispatchTouchEvent EXCEPTION: " + t);
             }
 
-            return mBase.dispatchTouchEvent(event);
+            return mBase != null && mBase.dispatchTouchEvent(event);
         }
 
         @Override public boolean dispatchKeyEvent(KeyEvent event) { return mBase.dispatchKeyEvent(event); }

@@ -66,9 +66,11 @@ jobs:
           tag_name: latest-so
           name: libMyMod.so (armeabi-v7a)
           body: |
-            Thư viện động `libMyMod.so` kiến trúc 32-bit (`armeabi-v7a`, Android API 21+) cho *GTA: Vice City* Android (`com.rockstargames.gtavc` / `libGTAVC.so`).
-            - Tự động quét `.dynsym` + `dlsym` tương thích nhiều phiên bản (`v1.09` – `v1.12`) và ghi log tại `/storage/emulated/0/Android/data/com.rockstargames.gtavc/files/mymod_symbols.log`.
-            - Phụ đề nổi Tiếng Việt chuẩn Android `TextView` + Lồng tiếng tự động `TextToSpeech` (`vi-VN`), không đụng vào `CFont`.
-            - Menu Mod Tiếng Việt (chạm 1 ngón 4 lần trong 600ms) + Gọi xe đầy đủ ID 130–236 + Vòng tròn chọn súng GTA V (nhấn giữ góc trên phải > 200ms).
+            Thư viện động `libMyMod.so` kiến trúc 32-bit (`armeabi-v7a`, Android API 21+) cho *GTA: Vice City* Android (`com.rockstargames.gtavc` / `libGTAVC.so`, hỗ trợ `v1.07` – `v1.12`).
+            - Engine Inline Hook ARM32 / Thumb-2 chuẩn sản xuất (ByteDance ShadowHook v1.0.10): xử lý đầy đủ PC-relative relocation (`LDR`, `ADR`, `ADD Rd, PC`, `CBZ/CBNZ`, `B/BL/BLX`, khối `IT`), bit Thumb, `mprotect` đa trang và `__builtin___clear_cache`.
+            - Tự động kiểm tra chữ ký hàm C++ mangled (`_Z...`) khớp chính xác kiểu chuỗi (`uint16_t*`/`char*`) và số tham số trước khi gắn hook.
+            - Toàn bộ thao tác nạp DEX, gắn `FrameLayout` và khởi tạo `TextToSpeech` chạy trên luồng chính Android (`ALooper` + `Activity.runOnUiThread`) có `ExceptionCheck()` & `try-catch (Throwable)`.
+            - Ghi nhật ký từng bước theo thời gian thực (`fflush`) tại `/storage/emulated/0/Android/data/com.rockstargames.gtavc/files/mymod_symbols.log` và bắt tín hiệu sập (`SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`) tại `mymod_crash.log`.
+            - Phụ đề nổi Tiếng Việt chuẩn Android `TextView` + Lồng tiếng tự động `TextToSpeech` (`vi-VN`), Menu Mod 4 chạm, gọi xe ID 130–236 và vòng tròn chọn súng GTA V.
           files: build/libMyMod.so
           make_latest: true

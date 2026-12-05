@@ -1,6 +1,8 @@
 #include "gtavc_symbols.h"
+#include "mymod_logger.h"
 
-#include <android/log.h>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -8,31 +10,27 @@
 #include <elf.h>
 #include <link.h>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
 #include <vector>
-
-#define SYM_LOG_TAG "MyModSymbols"
-#define SYM_LOGI(...) __android_log_print(ANDROID_LOG_INFO, SYM_LOG_TAG, __VA_ARGS__)
-#define SYM_LOGW(...) __android_log_print(ANDROID_LOG_WARN, SYM_LOG_TAG, __VA_ARGS__)
-#define SYM_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, SYM_LOG_TAG, __VA_ARGS__)
 
 GtAvcSymbols g_symbols;
 
 namespace {
 
 constexpr const char* kTargetLib = "libGTAVC.so";
-constexpr const char* kLogPath =
-    "/storage/emulated/0/Android/data/com.rockstargames.gtavc/files/mymod_symbols.log";
+std::atomic<bool> g_gtavcLoaded{false};
 
 struct DynSymRecord {
     std::string name;
     void* address = nullptr;
     uintptr_t offset = 0;
+    size_t symSize = 0;
+    uint8_t symType = 0;
 };
 
 struct PhdrScanCtx {
     uintptr_t baseAddr = 0;
+    std::string loadedPath;
     std::vector<DynSymRecord> symbols;
     bool found = false;
 };
@@ -45,11 +43,19 @@ bool endsWith(const char* str, const char* suffix) {
     return std::strcmp(str + slen - suflen, suffix) == 0;
 }
 
+bool startsWith(const std::string& s, const char* prefix) {
+    if (!prefix) return false;
+    size_t plen = std::strlen(prefix);
+    return s.size() >= plen && s.compare(0, plen, prefix) == 0;
+}
+
 uint32_t getSymCountFromGnuHash(const uint32_t* gnuHash) {
     if (!gnuHash) return 0;
     uint32_t nbuckets = gnuHash[0];
     uint32_t symoffset = gnuHash[1];
     uint32_t bloomSize = gnuHash[2];
+    if (nbuckets == 0 || nbuckets > 1000000 || bloomSize > 1000000) return 0;
+
     // On 32-bit ELF (armeabi-v7a), bloom words are uint32_t
     const uint32_t* buckets = gnuHash + 4 + bloomSize;
     const uint32_t* chains = buckets + nbuckets;
@@ -65,7 +71,8 @@ uint32_t getSymCountFromGnuHash(const uint32_t* gnuHash) {
     }
 
     uint32_t idx = maxSymIdx;
-    while (true) {
+    uint32_t guard = 0;
+    while (guard++ < 250000) {
         uint32_t chainVal = chains[idx - symoffset];
         ++idx;
         if (chainVal & 1u) {
@@ -83,13 +90,17 @@ int phdrCallback(struct dl_phdr_info* info, size_t /*size*/, void* data) {
 
     ctx->found = true;
     ctx->baseAddr = static_cast<uintptr_t>(info->dlpi_addr);
+    ctx->loadedPath = info->dlpi_name;
 
     const ElfW(Dyn)* dyn = nullptr;
+    uintptr_t maxLoadEnd = 0;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
-        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<const ElfW(Dyn)*>(
-                ctx->baseAddr + info->dlpi_phdr[i].p_vaddr);
-            break;
+        const auto& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_LOAD) {
+            uintptr_t segEnd = static_cast<uintptr_t>(ph.p_vaddr + ph.p_memsz);
+            if (segEnd > maxLoadEnd) maxLoadEnd = segEnd;
+        } else if (ph.p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const ElfW(Dyn)*>(ctx->baseAddr + ph.p_vaddr);
         }
     }
     if (!dyn) {
@@ -102,13 +113,14 @@ int phdrCallback(struct dl_phdr_info* info, size_t /*size*/, void* data) {
     const uint32_t* gnuHash = nullptr;
     size_t strsz = 0;
 
+    auto resolveDynPtr = [base = ctx->baseAddr, maxLoadEnd](uintptr_t p) -> uintptr_t {
+        if (p == 0) return 0;
+        if (p < maxLoadEnd) return base + p;
+        return (p < base) ? (base + p) : p;
+    };
+
     for (const ElfW(Dyn)* d = dyn; d->d_tag != DT_NULL; ++d) {
         uintptr_t ptr = d->d_un.d_ptr;
-        // On Android, dynamic pointers may be relocated or relative to baseAddr
-        auto resolveDynPtr = [base = ctx->baseAddr](uintptr_t p) -> uintptr_t {
-            if (p == 0) return 0;
-            return (p < base) ? (base + p) : p;
-        };
         switch (d->d_tag) {
             case DT_SYMTAB:
                 symtab = reinterpret_cast<const ElfW(Sym)*>(resolveDynPtr(ptr));
@@ -141,7 +153,6 @@ int phdrCallback(struct dl_phdr_info* info, size_t /*size*/, void* data) {
         symCount = getSymCountFromGnuHash(gnuHash);
     }
 
-    // Safety cap to avoid runaway memory reads on malformed headers
     if (symCount > 250000) symCount = 250000;
 
     ctx->symbols.reserve(symCount / 4);
@@ -157,54 +168,71 @@ int phdrCallback(struct dl_phdr_info* info, size_t /*size*/, void* data) {
         rec.name = name;
         rec.offset = static_cast<uintptr_t>(sym.st_value);
         rec.address = reinterpret_cast<void*>(ctx->baseAddr + sym.st_value);
+        rec.symSize = static_cast<size_t>(sym.st_size);
+        rec.symType = static_cast<uint8_t>(ELF32_ST_TYPE(sym.st_info));
         ctx->symbols.push_back(std::move(rec));
     }
 
     return 1;
 }
 
-bool containsAll(const std::string& haystack, const std::vector<const char*>& needles) {
-    for (const char* n : needles) {
-        if (haystack.find(n) == std::string::npos) {
-            return false;
-        }
+const DynSymRecord* findDynSymByName(const PhdrScanCtx& scan, const char* name) {
+    for (const auto& rec : scan.symbols) {
+        if (rec.name == name) return &rec;
     }
-    return true;
+    return nullptr;
 }
 
 bool resolveSymbol(
     GtAvcSymbolEntry& out,
     const char* logicalName,
+    bool expectFunction,
     void* dlHandle,
     const PhdrScanCtx& scan,
     const std::vector<const char*>& exactCandidates,
-    const std::vector<std::vector<const char*>>& tokenPatterns,
+    const std::vector<const char*>& exactPrefixes,
     const std::vector<const char*>& forbiddenTokens = {}) {
 
     out.logicalName = logicalName;
     out.address = nullptr;
     out.offset = 0;
+    out.symSize = 0;
+    out.symType = 0;
     out.mangledName.clear();
+    out.sig = {};
 
     // 1. Try exact dlsym candidates first (fastest & most precise)
     if (dlHandle) {
         for (const char* cand : exactCandidates) {
             void* addr = dlsym(dlHandle, cand);
             if (addr) {
+                const DynSymRecord* rec = findDynSymByName(scan, cand);
+                if (expectFunction && rec && rec->symType != STT_NOTYPE && rec->symType != STT_FUNC) {
+                    continue;
+                }
                 out.address = addr;
                 out.mangledName = cand;
-                if (scan.baseAddr && reinterpret_cast<uintptr_t>(addr) >= scan.baseAddr) {
+                if (rec) {
+                    out.offset = rec->offset;
+                    out.symSize = rec->symSize;
+                    out.symType = rec->symType;
+                } else if (scan.baseAddr && reinterpret_cast<uintptr_t>(addr) >= scan.baseAddr) {
                     out.offset = reinterpret_cast<uintptr_t>(addr) - scan.baseAddr;
+                }
+                if (expectFunction) {
+                    out.sig = ParseMangledSignature(out.mangledName);
                 }
                 return true;
             }
         }
     }
 
-    // 2. Fall back to .dynsym pattern scanning across APK versions (v1.09 - v1.12)
-    for (const auto& pattern : tokenPatterns) {
+    // 2. Fall back to strict prefix scanning over .dynsym across APK versions (v1.07 - v1.12)
+    for (const char* prefix : exactPrefixes) {
         for (const auto& rec : scan.symbols) {
-            if (!containsAll(rec.name, pattern)) continue;
+            if (!startsWith(rec.name, prefix)) continue;
+            if (expectFunction && rec.symType != STT_NOTYPE && rec.symType != STT_FUNC) continue;
+
             bool blocked = false;
             for (const char* bad : forbiddenTokens) {
                 if (rec.name.find(bad) != std::string::npos) {
@@ -214,11 +242,15 @@ bool resolveSymbol(
             }
             if (blocked) continue;
 
-            // Verify with dlsym when possible to respect RTLD symbol interposition / thumb bit
             void* verified = dlHandle ? dlsym(dlHandle, rec.name.c_str()) : nullptr;
             out.address = verified ? verified : rec.address;
             out.mangledName = rec.name;
             out.offset = rec.offset;
+            out.symSize = rec.symSize;
+            out.symType = rec.symType;
+            if (expectFunction) {
+                out.sig = ParseMangledSignature(out.mangledName);
+            }
             return true;
         }
     }
@@ -226,24 +258,198 @@ bool resolveSymbol(
     return false;
 }
 
-void ensureParentDir(const char* filePath) {
-    std::string path(filePath);
-    size_t pos = path.find_last_of('/');
-    if (pos == std::string::npos) return;
-    std::string dir = path.substr(0, pos);
-    for (size_t i = 1; i < dir.size(); ++i) {
-        if (dir[i] == '/') {
-            std::string sub = dir.substr(0, i);
-            mkdir(sub.c_str(), 0755);
+// Skips an Itanium C++ ABI nested name or source-name component starting at pos.
+bool skipItaniumNameOrNested(const std::string& s, size_t& pos) {
+    if (pos >= s.size()) return false;
+    if (s[pos] == 'N') {
+        ++pos;
+        while (pos < s.size() && (s[pos] == 'K' || s[pos] == 'V' || s[pos] == 'r')) ++pos;
+        while (pos < s.size() && s[pos] != 'E') {
+            if (!std::isdigit(static_cast<unsigned char>(s[pos]))) {
+                return false;
+            }
+            size_t len = 0;
+            while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+                len = len * 10 + static_cast<size_t>(s[pos] - '0');
+                ++pos;
+            }
+            if (len == 0 || pos + len > s.size()) return false;
+            pos += len;
         }
+        if (pos >= s.size() || s[pos] != 'E') return false;
+        ++pos; // consume 'E'
+        return true;
     }
-    mkdir(dir.c_str(), 0755);
+    if (std::isdigit(static_cast<unsigned char>(s[pos]))) {
+        size_t len = 0;
+        while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+            len = len * 10 + static_cast<size_t>(s[pos] - '0');
+            ++pos;
+        }
+        if (len == 0 || pos + len > s.size()) return false;
+        pos += len;
+        return true;
+    }
+    return false;
 }
 
 } // namespace
 
+const char* TextEncodingName(TextParamEncoding enc) {
+    switch (enc) {
+        case TextParamEncoding::Ucs2:   return "uint16_t*(UCS2)";
+        case TextParamEncoding::Utf8:   return "char*(ASCII/UTF8)";
+        case TextParamEncoding::Wide32: return "wchar_t*(UTF32)";
+        default:                        return "unknown";
+    }
+}
+
+MangledSignatureInfo ParseMangledSignature(const std::string& mangledName) {
+    MangledSignatureInfo info;
+    if (mangledName.size() < 4 || mangledName[0] != '_' || mangledName[1] != 'Z') {
+        return info;
+    }
+
+    size_t pos = 2;
+    if (!skipItaniumNameOrNested(mangledName, pos)) {
+        return info;
+    }
+
+    if (pos >= mangledName.size()) {
+        // Data symbol (no parameter list)
+        return info;
+    }
+
+    info.rawSuffix = mangledName.substr(pos);
+
+    // Zero-argument function: suffix == "v"
+    if (info.rawSuffix == "v") {
+        info.valid = true;
+        info.paramCount = 0;
+        info.allScalarOrPtr = true;
+        return info;
+    }
+
+    bool allScalar = true;
+    int count = 0;
+    std::vector<bool> prevWasPtr;
+
+    size_t i = pos;
+    while (i < mangledName.size()) {
+        char c = mangledName[i];
+
+        if (c == 'P') {
+            // Pointer type (always 32-bit word in ARM32 AAPCS)
+            ++i;
+            while (i < mangledName.size() &&
+                   (mangledName[i] == 'K' || mangledName[i] == 'V' || mangledName[i] == 'r')) {
+                ++i;
+            }
+            if (i >= mangledName.size()) {
+                allScalar = false;
+                break;
+            }
+
+            char pointee = mangledName[i];
+            if (count == 0) {
+                if (pointee == 't') {
+                    info.firstParamText = TextParamEncoding::Ucs2;
+                } else if (pointee == 'c') {
+                    info.firstParamText = TextParamEncoding::Utf8;
+                } else if (pointee == 'w') {
+                    info.firstParamText = TextParamEncoding::Wide32;
+                }
+            }
+
+            // Consume pointee encoding
+            if (pointee == 'P') {
+                // Pointer to pointer: consume nested pointers + base
+                while (i < mangledName.size() &&
+                       (mangledName[i] == 'P' || mangledName[i] == 'K' ||
+                        mangledName[i] == 'V' || mangledName[i] == 'r')) {
+                    ++i;
+                }
+                if (i >= mangledName.size()) { allScalar = false; break; }
+                if (mangledName[i] == 'N' || std::isdigit(static_cast<unsigned char>(mangledName[i]))) {
+                    if (!skipItaniumNameOrNested(mangledName, i)) { allScalar = false; break; }
+                } else {
+                    ++i;
+                }
+            } else if (pointee == 'N' || std::isdigit(static_cast<unsigned char>(pointee))) {
+                if (!skipItaniumNameOrNested(mangledName, i)) {
+                    allScalar = false;
+                    break;
+                }
+            } else if (pointee == 'S') {
+                ++i;
+                while (i < mangledName.size() && mangledName[i] != '_') ++i;
+                if (i < mangledName.size()) ++i;
+            } else {
+                // Builtin scalar pointee (t, c, w, v, i, j, etc.)
+                ++i;
+            }
+
+            prevWasPtr.push_back(true);
+            ++count;
+            continue;
+        }
+
+        // 32-bit or smaller scalar integer/bool types in ARM32 AAPCS
+        if (c == 'b' || c == 'c' || c == 'a' || c == 'h' ||
+            c == 's' || c == 't' || c == 'i' || c == 'j' ||
+            c == 'l' || c == 'm' || c == 'w') {
+            ++i;
+            prevWasPtr.push_back(false);
+            ++count;
+            continue;
+        }
+
+        // Substitution (S_, S0_, S1_, ...) - commonly repeats an earlier pointer type like Pt/PKt
+        if (c == 'S') {
+            ++i;
+            size_t subIdx = 0;
+            bool hasDigits = false;
+            while (i < mangledName.size() && mangledName[i] != '_') {
+                hasDigits = true;
+                if (std::isdigit(static_cast<unsigned char>(mangledName[i]))) {
+                    subIdx = subIdx * 36 + static_cast<size_t>(mangledName[i] - '0');
+                }
+                ++i;
+            }
+            if (i >= mangledName.size() || mangledName[i] != '_') {
+                allScalar = false;
+                break;
+            }
+            ++i; // consume '_'
+            // Conservative: only accept substitution if previous params were pointers (32-bit)
+            bool safeSub = false;
+            for (bool p : prevWasPtr) {
+                if (p) { safeSub = true; break; }
+            }
+            if (!safeSub && hasDigits) {
+                allScalar = false;
+            }
+            ++count;
+            continue;
+        }
+
+        // Float/double/64-bit/struct-by-value/reference -> NOT simple 32-bit integer AAPCS!
+        allScalar = false;
+        break;
+    }
+
+    info.valid = (i == mangledName.size()) && (count > 0);
+    info.paramCount = count;
+    info.allScalarOrPtr = info.valid && allScalar;
+    return info;
+}
+
+bool IsGtAvcLibLoaded() {
+    return g_gtavcLoaded.load(std::memory_order_acquire);
+}
+
 bool InitGtAvcSymbols() {
-    SYM_LOGI("Waiting for %s to load...", kTargetLib);
+    MyModLogStep("SYM_WAIT", "Waiting for %s to be loaded...", kTargetLib);
 
     void* handle = nullptr;
     PhdrScanCtx scan;
@@ -267,113 +473,182 @@ bool InitGtAvcSymbols() {
     }
 
     if (!scan.found || !handle) {
-        SYM_LOGE("Timed out waiting for %s", kTargetLib);
+        MyModLogStep("SYM_TIMEOUT", "Timed out waiting for %s", kTargetLib);
         return false;
     }
 
     g_symbols.baseAddress = scan.baseAddr;
     g_symbols.dlHandle = handle;
     g_symbols.totalDynSymsScanned = scan.symbols.size();
+    MyModSetTargetLibBase(scan.baseAddr);
+    g_gtavcLoaded.store(true, std::memory_order_release);
 
-    SYM_LOGI("Loaded %s at base=0x%08x, scanned %zu dynamic symbols",
-             kTargetLib,
-             static_cast<unsigned>(scan.baseAddr),
-             scan.symbols.size());
+    MyModLogStep("LIB_FOUND", "Found %s path=%s base=0x%08x dynsyms=%zu",
+                 kTargetLib,
+                 scan.loadedPath.c_str(),
+                 static_cast<unsigned>(scan.baseAddr),
+                 scan.symbols.size());
+
+    // Log all candidate CMessages/CHud/CGame symbols actually exported by this libGTAVC.so build
+    // (critical for diagnosing v1.07 vs v1.09 vs v1.12 ABI differences)
+    MyModLogRaw("--- Exported CMessages / CHud / CGame::Process candidates in libGTAVC.so ---");
+    int dumpCount = 0;
+    for (const auto& rec : scan.symbols) {
+        if (startsWith(rec.name, "_ZN9CMessages10AddMessage") ||
+            startsWith(rec.name, "_ZN9CMessages15AddMessageJumpQ") ||
+            startsWith(rec.name, "_ZN9CMessages13AddBigMessage") ||
+            startsWith(rec.name, "_ZN4CHud10SetMessage") ||
+            startsWith(rec.name, "_ZN4CHud14SetHelpMessage") ||
+            startsWith(rec.name, "_ZN5CGame7Process") ||
+            startsWith(rec.name, "_ZN6CTimer6Update")) {
+            MyModLogRaw("  CAND: %s | addr=0x%08x | off=0x%08x | sz=%zu | type=%u | isa=%s",
+                        rec.name.c_str(),
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(rec.address)),
+                        static_cast<unsigned>(rec.offset),
+                        rec.symSize,
+                        static_cast<unsigned>(rec.symType),
+                        (reinterpret_cast<uintptr_t>(rec.address) & 1u) ? "Thumb" : "ARM");
+            if (++dumpCount >= 40) break;
+        }
+    }
 
     // Resolve all required symbols
-    resolveSymbol(g_symbols.ms_fTimeScale, "CTimer::ms_fTimeScale", handle, scan,
+    resolveSymbol(g_symbols.ms_fTimeScale, "CTimer::ms_fTimeScale", false, handle, scan,
         {"_ZN6CTimer13ms_fTimeScaleE"},
-        {{"6CTimer", "ms_fTimeScale"}});
+        {"_ZN6CTimer13ms_fTimeScaleE"});
 
-    resolveSymbol(g_symbols.worldPlayers, "CWorld::Players", handle, scan,
+    resolveSymbol(g_symbols.worldPlayers, "CWorld::Players", false, handle, scan,
         {"_ZN6CWorld7PlayersE"},
-        {{"6CWorld", "7PlayersE"}});
+        {"_ZN6CWorld7PlayersE"});
 
-    resolveSymbol(g_symbols.findPlayerPed, "FindPlayerPed", handle, scan,
+    resolveSymbol(g_symbols.findPlayerPed, "FindPlayerPed", true, handle, scan,
         {"_Z13FindPlayerPedv", "_Z13FindPlayerPedi"},
-        {{"FindPlayerPed"}});
+        {"_Z13FindPlayerPed"});
 
-    resolveSymbol(g_symbols.findPlayerVehicle, "FindPlayerVehicle", handle, scan,
+    resolveSymbol(g_symbols.findPlayerVehicle, "FindPlayerVehicle", true, handle, scan,
         {"_Z17FindPlayerVehiclev", "_Z17FindPlayerVehicleib", "_Z17FindPlayerVehiclei"},
-        {{"FindPlayerVehicle"}});
+        {"_Z17FindPlayerVehicle"});
 
-    resolveSymbol(g_symbols.pedGiveWeapon, "CPed::GiveWeapon", handle, scan,
+    resolveSymbol(g_symbols.pedGiveWeapon, "CPed::GiveWeapon", true, handle, scan,
         {"_ZN4CPed10GiveWeaponE11eWeaponTypejb", "_ZN4CPed10GiveWeaponE11eWeaponTypeib"},
-        {{"4CPed", "10GiveWeaponE"}});
+        {"_ZN4CPed10GiveWeaponE"});
 
-    resolveSymbol(g_symbols.pedSetCurrentWeapon, "CPed::SetCurrentWeapon", handle, scan,
+    resolveSymbol(g_symbols.pedSetCurrentWeapon, "CPed::SetCurrentWeapon", true, handle, scan,
         {"_ZN4CPed16SetCurrentWeaponE11eWeaponType", "_ZN4CPed16SetCurrentWeaponEi"},
-        {{"4CPed", "16SetCurrentWeaponE11eWeaponType"}, {"4CPed", "16SetCurrentWeaponE"}});
+        {"_ZN4CPed16SetCurrentWeaponE"});
 
-    resolveSymbol(g_symbols.requestModel, "CStreaming::RequestModel", handle, scan,
+    resolveSymbol(g_symbols.requestModel, "CStreaming::RequestModel", true, handle, scan,
         {"_ZN10CStreaming12RequestModelEii"},
-        {{"10CStreaming", "12RequestModelE"}});
+        {"_ZN10CStreaming12RequestModelE"});
 
-    resolveSymbol(g_symbols.loadAllRequestedModels, "CStreaming::LoadAllRequestedModels", handle, scan,
+    resolveSymbol(g_symbols.loadAllRequestedModels, "CStreaming::LoadAllRequestedModels", true, handle, scan,
         {"_ZN10CStreaming22LoadAllRequestedModelsEb"},
-        {{"10CStreaming", "22LoadAllRequestedModelsE"}});
+        {"_ZN10CStreaming22LoadAllRequestedModelsE"});
 
-    resolveSymbol(g_symbols.createCarForScript, "CCarCtrl::CreateCarForScript", handle, scan,
+    resolveSymbol(g_symbols.createCarForScript, "CCarCtrl::CreateCarForScript", true, handle, scan,
         {"_ZN8CCarCtrl18CreateCarForScriptEi7CVectorh", "_ZN8CCarCtrl18CreateCarForScriptEi7CVectorb"},
-        {{"8CCarCtrl", "18CreateCarForScriptE"}});
+        {"_ZN8CCarCtrl18CreateCarForScriptE"});
 
-    resolveSymbol(g_symbols.worldAdd, "CWorld::Add", handle, scan,
+    resolveSymbol(g_symbols.worldAdd, "CWorld::Add", true, handle, scan,
         {"_ZN6CWorld3AddEP7CEntity"},
-        {{"6CWorld", "3AddEP7CEntity"}});
+        {"_ZN6CWorld3AddEP7CEntity"});
 
-    // Subtitle functions
-    resolveSymbol(g_symbols.messagesAddMessage, "CMessages::AddMessage", handle, scan,
-        {"_ZN9CMessages10AddMessageEPtjt", "_ZN9CMessages10AddMessageEPtjj"},
-        {{"9CMessages", "10AddMessageE"}},
+    // Subtitle functions (supporting UCS-2 Pt/PKt and ASCII/UTF-8 Pc/PKc + 1..5 args across v1.07-v1.12)
+    resolveSymbol(g_symbols.messagesAddMessage, "CMessages::AddMessage", true, handle, scan,
+        {
+            "_ZN9CMessages10AddMessageEPtjt",
+            "_ZN9CMessages10AddMessageEPKtjt",
+            "_ZN9CMessages10AddMessageEPtjj",
+            "_ZN9CMessages10AddMessageEPtjtbb",
+            "_ZN9CMessages10AddMessageEPKtjtbb",
+            "_ZN9CMessages10AddMessageEPtjtb",
+            "_ZN9CMessages10AddMessageEPcjt",
+            "_ZN9CMessages10AddMessageEPKcjt",
+            "_ZN9CMessages10AddMessageEPcjtbb",
+            "_ZN9CMessages10AddMessageEPKcjtbb",
+        },
+        {"_ZN9CMessages10AddMessageE"},
         {"WithNumber", "WithString", "JumpQ", "Soon"});
 
-    resolveSymbol(g_symbols.messagesAddMessageJumpQ, "CMessages::AddMessageJumpQ", handle, scan,
-        {"_ZN9CMessages15AddMessageJumpQEPtjt", "_ZN9CMessages15AddMessageJumpQEPtjj"},
-        {{"9CMessages", "15AddMessageJumpQE"}},
+    resolveSymbol(g_symbols.messagesAddMessageJumpQ, "CMessages::AddMessageJumpQ", true, handle, scan,
+        {
+            "_ZN9CMessages15AddMessageJumpQEPtjt",
+            "_ZN9CMessages15AddMessageJumpQEPKtjt",
+            "_ZN9CMessages15AddMessageJumpQEPtjj",
+            "_ZN9CMessages15AddMessageJumpQEPtjtbb",
+            "_ZN9CMessages15AddMessageJumpQEPKtjtbb",
+            "_ZN9CMessages15AddMessageJumpQEPtjtb",
+            "_ZN9CMessages15AddMessageJumpQEPcjt",
+            "_ZN9CMessages15AddMessageJumpQEPKcjt",
+            "_ZN9CMessages15AddMessageJumpQEPcjtbb",
+            "_ZN9CMessages15AddMessageJumpQEPKcjtbb",
+        },
+        {"_ZN9CMessages15AddMessageJumpQE"},
         {"WithNumber", "WithString"});
 
-    resolveSymbol(g_symbols.messagesAddBigMessage, "CMessages::AddBigMessage", handle, scan,
-        {"_ZN9CMessages13AddBigMessageEPtjt", "_ZN9CMessages13AddBigMessageEPtjj"},
-        {{"9CMessages", "13AddBigMessageE"}},
+    resolveSymbol(g_symbols.messagesAddBigMessage, "CMessages::AddBigMessage", true, handle, scan,
+        {
+            "_ZN9CMessages13AddBigMessageEPtjt",
+            "_ZN9CMessages13AddBigMessageEPKtjt",
+            "_ZN9CMessages13AddBigMessageEPtjj",
+            "_ZN9CMessages13AddBigMessageEPcjt",
+            "_ZN9CMessages13AddBigMessageEPKcjt",
+        },
+        {"_ZN9CMessages13AddBigMessageE"},
         {"WithNumber", "Q"});
 
-    resolveSymbol(g_symbols.hudSetMessage, "CHud::SetMessage", handle, scan,
-        {"_ZN4CHud10SetMessageEPt"},
-        {{"4CHud", "10SetMessageE"}});
+    resolveSymbol(g_symbols.hudSetMessage, "CHud::SetMessage", true, handle, scan,
+        {
+            "_ZN4CHud10SetMessageEPt",
+            "_ZN4CHud10SetMessageEPKt",
+            "_ZN4CHud10SetMessageEPc",
+            "_ZN4CHud10SetMessageEPKc",
+        },
+        {"_ZN4CHud10SetMessageE"});
 
-    resolveSymbol(g_symbols.hudSetHelpMessage, "CHud::SetHelpMessage", handle, scan,
-        {"_ZN4CHud14SetHelpMessageEPtbb", "_ZN4CHud14SetHelpMessageEPtbbb"},
-        {{"4CHud", "14SetHelpMessageE"}});
+    resolveSymbol(g_symbols.hudSetHelpMessage, "CHud::SetHelpMessage", true, handle, scan,
+        {
+            "_ZN4CHud14SetHelpMessageEPtbb",
+            "_ZN4CHud14SetHelpMessageEPtbbb",
+            "_ZN4CHud14SetHelpMessageEPtbbbb",
+            "_ZN4CHud14SetHelpMessageEPKtbb",
+            "_ZN4CHud14SetHelpMessageEPKtbbb",
+            "_ZN4CHud14SetHelpMessageEPKtbbbb",
+            "_ZN4CHud14SetHelpMessageEPKcbb",
+            "_ZN4CHud14SetHelpMessageEPKcbbb",
+            "_ZN4CHud14SetHelpMessageEPKcbbbb",
+            "_ZN4CHud14SetHelpMessageEPcbb",
+            "_ZN4CHud14SetHelpMessageEPcbbb",
+        },
+        {"_ZN4CHud14SetHelpMessageE"});
 
     // Game loop & mission script state
-    resolveSymbol(g_symbols.gameProcess, "CGame::Process", handle, scan,
+    resolveSymbol(g_symbols.gameProcess, "CGame::Process", true, handle, scan,
         {"_ZN5CGame7ProcessEv"},
-        {{"5CGame", "7ProcessEv"}});
+        {"_ZN5CGame7ProcessEv"});
 
-    resolveSymbol(g_symbols.timerUpdate, "CTimer::Update", handle, scan,
+    resolveSymbol(g_symbols.timerUpdate, "CTimer::Update", true, handle, scan,
         {"_ZN6CTimer6UpdateEv"},
-        {{"6CTimer", "6UpdateEv"}});
+        {"_ZN6CTimer6UpdateEv"});
 
-    resolveSymbol(g_symbols.onAMissionFlag, "CTheScripts::OnAMissionFlag", handle, scan,
+    resolveSymbol(g_symbols.onAMissionFlag, "CTheScripts::OnAMissionFlag", false, handle, scan,
         {"_ZN11CTheScripts14OnAMissionFlagE"},
-        {{"11CTheScripts", "14OnAMissionFlagE"}});
+        {"_ZN11CTheScripts14OnAMissionFlagE"});
 
-    resolveSymbol(g_symbols.scriptSpace, "CTheScripts::ScriptSpace", handle, scan,
+    resolveSymbol(g_symbols.scriptSpace, "CTheScripts::ScriptSpace", false, handle, scan,
         {"_ZN11CTheScripts11ScriptSpaceE"},
-        {{"11CTheScripts", "11ScriptSpaceE"}});
+        {"_ZN11CTheScripts11ScriptSpaceE"});
 
-    resolveSymbol(g_symbols.pActiveScripts, "CTheScripts::pActiveScripts", handle, scan,
+    resolveSymbol(g_symbols.pActiveScripts, "CTheScripts::pActiveScripts", false, handle, scan,
         {"_ZN11CTheScripts14pActiveScriptsE"},
-        {{"11CTheScripts", "14pActiveScriptsE"}});
+        {"_ZN11CTheScripts14pActiveScriptsE"});
 
+    MyModLogStep("SYM_RESOLVED", "Symbol resolution finished; dumping summary table");
     DumpGtAvcSymbolsLog();
     return true;
 }
 
 void DumpGtAvcSymbolsLog() {
-    ensureParentDir(kLogPath);
-    FILE* f = std::fopen(kLogPath, "w");
-
     const GtAvcSymbolEntry* entries[] = {
         &g_symbols.ms_fTimeScale,
         &g_symbols.worldPlayers,
@@ -397,48 +672,30 @@ void DumpGtAvcSymbolsLog() {
         &g_symbols.pActiveScripts,
     };
 
-    auto logLine = [&](const char* line) {
-        SYM_LOGI("%s", line);
-        if (f) {
-            std::fprintf(f, "%s\n", line);
-        }
-    };
-
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-        "=== libMyMod.so Symbol Report ===\n"
-        "Target: %s\n"
-        "Base Address: 0x%08x\n"
-        "Total .dynsym Scanned: %zu\n"
-        "------------------------------------------------------------",
-        kTargetLib,
-        static_cast<unsigned>(g_symbols.baseAddress),
-        g_symbols.totalDynSymsScanned);
-    logLine(buf);
+    MyModLogRaw("------------------------------------------------------------");
+    MyModLogRaw("=== libMyMod.so Symbol & Hook Summary (base=0x%08x, dynsyms=%zu) ===",
+                static_cast<unsigned>(g_symbols.baseAddress),
+                g_symbols.totalDynSymsScanned);
 
     int foundCount = 0;
     for (const GtAvcSymbolEntry* e : entries) {
         if (e->address) ++foundCount;
-        std::snprintf(buf, sizeof(buf),
-            "[%-9s] %-34s | addr=0x%08x | off=0x%08x | hook=%s | sym=%s",
-            e->address ? "FOUND" : "NOT_FOUND",
-            e->logicalName,
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(e->address)),
-            static_cast<unsigned>(e->offset),
-            e->hooked ? "YES" : "NO",
-            e->mangledName.empty() ? "-" : e->mangledName.c_str());
-        logLine(buf);
+        uintptr_t addr = reinterpret_cast<uintptr_t>(e->address);
+        const char* isa = e->address ? ((addr & 1u) ? "Thumb" : "ARM") : "-";
+        MyModLogRaw("[%-9s] %-30s | addr=0x%08x | off=0x%08x | sz=%4zu | %-5s | hook=%-3s | args=%d(%s) | sym=%s",
+                    e->address ? "FOUND" : "NOT_FOUND",
+                    e->logicalName,
+                    static_cast<unsigned>(addr),
+                    static_cast<unsigned>(e->offset),
+                    e->symSize,
+                    isa,
+                    e->hooked ? "YES" : "NO",
+                    e->sig.paramCount,
+                    e->sig.valid ? (e->sig.allScalarOrPtr ? "OK" : "NONSCALAR") : "-",
+                    e->mangledName.empty() ? "-" : e->mangledName.c_str());
     }
 
-    std::snprintf(buf, sizeof(buf),
-        "------------------------------------------------------------\n"
-        "Summary: %d / %zu symbols resolved.",
-        foundCount, sizeof(entries) / sizeof(entries[0]));
-    logLine(buf);
-
-    if (f) {
-        std::fclose(f);
-    } else {
-        SYM_LOGW("Could not open %s for writing (storage permission or path unavailable)", kLogPath);
-    }
+    MyModLogRaw("Summary: %d / %zu symbols resolved.",
+                foundCount, sizeof(entries) / sizeof(entries[0]));
+    MyModLogRaw("------------------------------------------------------------");
 }

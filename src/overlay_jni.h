@@ -3,8 +3,12 @@
 #include <cstdint>
 #include <jni.h>
 
-// Attaches the transparent Android FrameLayout overlay (Subtitles TextView, TTS,
-// 4-tap Vietnamese Mod Menu, GTA V Weapon Wheel) to the game's current Activity.
+// Must be called synchronously inside JNI_OnLoad so we can capture the Android Main Thread
+// ALooper (if JNI_OnLoad runs on the UI thread) for 100% main-thread DEX & Activity attachment.
+void OverlayJniOnLoad(JavaVM* vm);
+
+// Starts waiting for libGTAVC.so and the active game Activity, then loads the embedded DEX
+// and attaches the transparent Android FrameLayout overlay via Activity.runOnUiThread.
 void InitOverlayJni(JavaVM* vm);
 
 // Thread-safe call from C++ hooks to display Vietnamese subtitles on Android TextView
