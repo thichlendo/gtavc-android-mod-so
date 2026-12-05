@@ -193,11 +193,11 @@ static size_t sh_exit_get_gaps(xdl_info_t *dlinfo, sh_exit_gap_t *gaps, size_t g
     sh_exit_gap_t gap = {0, 0, false, false};
     if (cur_phdr->p_flags & PF_X) {
       // From: last PF_X page's unused memory tail space.
-      // To: next page start.
+      // To: end of the last mapped PF_X page (never cross into PROT_NONE / unmapped inter-segment holes).
       gap.start = SH_UTIL_ALIGN_END(cur_end, 0x10);
-      gap.end = next_page_start;
+      gap.end = cur_page_end;
       gap.need_fill_zero = true;
-      gap.readable = (cur_phdr->p_flags & PF_R && cur_page_end == next_page_start);
+      gap.readable = ((cur_phdr->p_flags & PF_R) != 0);
     } else if (cur_page_end > cur_file_page_end) {
       // From: last .bss page(which must NOT be file backend)'s unused memory tail space.
       // To: next page start.
@@ -334,9 +334,9 @@ static int sh_exit_alloc_in_library(uintptr_t *exit_addr, uintptr_t pc, xdl_info
     sh_exit_gap_t gaps[SH_EXIT_GAPS_CAP];
     size_t gaps_used = sh_exit_get_gaps(dlinfo, gaps, SH_EXIT_GAPS_CAP, elf_loaded_by_kernel);
     for (size_t i = 0; i < gaps_used; i++) {
-      // fill zero
+      // fill zero (NEVER return directly out of SH_SIG_TRY while holding sh_exit_lock!)
       if (gaps[i].need_fill_zero) {
-        if (0 != sh_exit_fill_zero(gaps[i].start, gaps[i].end, gaps[i].readable, dlinfo)) return -1;
+        if (0 != sh_exit_fill_zero(gaps[i].start, gaps[i].end, gaps[i].readable, dlinfo)) continue;
       }
 
       if (0 == (r = sh_exit_try_alloc_in_library(exit_addr, pc, dlinfo, exit, exit_len, range_low, range_high,

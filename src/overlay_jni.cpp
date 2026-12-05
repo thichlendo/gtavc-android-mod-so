@@ -135,12 +135,28 @@ void JNICALL jniSetInfiniteAmmo(JNIEnv*, jclass, jboolean enabled) {
     ModSetInfiniteAmmo(enabled == JNI_TRUE);
 }
 
+void JNICALL jniSetNeverWanted(JNIEnv*, jclass, jboolean enabled) {
+    ModSetNeverWanted(enabled == JNI_TRUE);
+}
+
+void JNICALL jniClearWanted(JNIEnv*, jclass) {
+    ModClearWanted();
+}
+
 void JNICALL jniGiveAllWeapons(JNIEnv*, jclass) {
     ModGiveAllWeapons();
 }
 
 void JNICALL jniSpawnVehicle(JNIEnv*, jclass, jint modelId) {
     ModSpawnVehicle(static_cast<int32_t>(modelId));
+}
+
+void JNICALL jniFixVehicle(JNIEnv*, jclass) {
+    ModFixVehicle();
+}
+
+void JNICALL jniSetWeather(JNIEnv*, jclass, jint weatherIndex) {
+    ModSetWeather(static_cast<int32_t>(weatherIndex));
 }
 
 void JNICALL jniPassMission(JNIEnv*, jclass) {
@@ -170,8 +186,12 @@ static const JNINativeMethod kNativeMethods[] = {
     {"nativeAddMoney", "(I)V", reinterpret_cast<void*>(jniAddMoney)},
     {"nativeSetGodMode", "(Z)V", reinterpret_cast<void*>(jniSetGodMode)},
     {"nativeSetInfiniteAmmo", "(Z)V", reinterpret_cast<void*>(jniSetInfiniteAmmo)},
+    {"nativeSetNeverWanted", "(Z)V", reinterpret_cast<void*>(jniSetNeverWanted)},
+    {"nativeClearWanted", "()V", reinterpret_cast<void*>(jniClearWanted)},
     {"nativeGiveAllWeapons", "()V", reinterpret_cast<void*>(jniGiveAllWeapons)},
     {"nativeSpawnVehicle", "(I)V", reinterpret_cast<void*>(jniSpawnVehicle)},
+    {"nativeFixVehicle", "()V", reinterpret_cast<void*>(jniFixVehicle)},
+    {"nativeSetWeather", "(I)V", reinterpret_cast<void*>(jniSetWeather)},
     {"nativePassMission", "()V", reinterpret_cast<void*>(jniPassMission)},
     {"nativeSetTimeScale", "(F)V", reinterpret_cast<void*>(jniSetTimeScale)},
     {"nativeSelectWeapon", "(I)V", reinterpret_cast<void*>(jniSelectWeapon)},

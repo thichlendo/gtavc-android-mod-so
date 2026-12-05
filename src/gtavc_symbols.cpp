@@ -29,6 +29,8 @@ struct DynSymRecord {
 };
 
 struct PhdrScanCtx {
+    uintptr_t mapsBaseHint = 0;
+    std::string mapsPathHint;
     uintptr_t baseAddr = 0;
     std::string loadedPath;
     std::vector<DynSymRecord> symbols;
@@ -47,6 +49,43 @@ bool startsWith(const std::string& s, const char* prefix) {
     if (!prefix) return false;
     size_t plen = std::strlen(prefix);
     return s.size() >= plen && s.compare(0, plen, prefix) == 0;
+}
+
+// Finds libGTAVC.so base address and full path from /proc/self/maps.
+// Crucial on Android when libGTAVC.so has DT_SONAME = ".so" (as in v1.07).
+bool findTargetInProcMaps(uintptr_t& outBase, std::string& outPath) {
+    outBase = 0;
+    outPath.clear();
+    FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) return false;
+
+    char line[1024];
+    while (std::fgets(line, sizeof(line), f)) {
+        if (!std::strstr(line, kTargetLib)) continue;
+
+        unsigned long start = 0;
+        unsigned long end = 0;
+        unsigned long offset = 0;
+        char perms[8] = {};
+        if (std::sscanf(line, "%lx-%lx %7s %lx", &start, &end, perms, &offset) == 4) {
+            if (offset == 0 && perms[0] == 'r') {
+                outBase = static_cast<uintptr_t>(start);
+                const char* pathStart = std::strchr(line, '/');
+                if (pathStart) {
+                    outPath = pathStart;
+                    while (!outPath.empty() &&
+                           (outPath.back() == '\n' || outPath.back() == '\r' || outPath.back() == ' ')) {
+                        outPath.pop_back();
+                    }
+                }
+                std::fclose(f);
+                return true;
+            }
+        }
+    }
+
+    std::fclose(f);
+    return false;
 }
 
 uint32_t getSymCountFromGnuHash(const uint32_t* gnuHash) {
@@ -84,13 +123,21 @@ uint32_t getSymCountFromGnuHash(const uint32_t* gnuHash) {
 
 int phdrCallback(struct dl_phdr_info* info, size_t /*size*/, void* data) {
     auto* ctx = static_cast<PhdrScanCtx*>(data);
-    if (!info || !info->dlpi_name || !endsWith(info->dlpi_name, kTargetLib)) {
+    if (!info) return 0;
+
+    bool nameMatch = (info->dlpi_name && endsWith(info->dlpi_name, kTargetLib));
+    bool addrMatch = (ctx->mapsBaseHint != 0 && static_cast<uintptr_t>(info->dlpi_addr) == ctx->mapsBaseHint);
+    if (!nameMatch && !addrMatch) {
         return 0;
     }
 
     ctx->found = true;
     ctx->baseAddr = static_cast<uintptr_t>(info->dlpi_addr);
-    ctx->loadedPath = info->dlpi_name;
+    if (!ctx->mapsPathHint.empty()) {
+        ctx->loadedPath = ctx->mapsPathHint;
+    } else if (info->dlpi_name) {
+        ctx->loadedPath = info->dlpi_name;
+    }
 
     const ElfW(Dyn)* dyn = nullptr;
     uintptr_t maxLoadEnd = 0;
@@ -201,29 +248,35 @@ bool resolveSymbol(
     out.mangledName.clear();
     out.sig = {};
 
-    // 1. Try exact dlsym candidates first (fastest & most precise)
-    if (dlHandle) {
-        for (const char* cand : exactCandidates) {
-            void* addr = dlsym(dlHandle, cand);
-            if (addr) {
-                const DynSymRecord* rec = findDynSymByName(scan, cand);
-                if (expectFunction && rec && rec->symType != STT_NOTYPE && rec->symType != STT_FUNC) {
-                    continue;
-                }
-                out.address = addr;
-                out.mangledName = cand;
-                if (rec) {
-                    out.offset = rec->offset;
-                    out.symSize = rec->symSize;
-                    out.symType = rec->symType;
-                } else if (scan.baseAddr && reinterpret_cast<uintptr_t>(addr) >= scan.baseAddr) {
-                    out.offset = reinterpret_cast<uintptr_t>(addr) - scan.baseAddr;
-                }
-                if (expectFunction) {
-                    out.sig = ParseMangledSignature(out.mangledName);
-                }
-                return true;
+    // 1. Try exact candidates via ELF .dynsym first (immune to DT_SONAME=".so" issues) + dlsym cross-check
+    for (const char* cand : exactCandidates) {
+        const DynSymRecord* rec = findDynSymByName(scan, cand);
+        void* dlAddr = dlHandle ? dlsym(dlHandle, cand) : nullptr;
+
+        if (rec) {
+            if (expectFunction && rec->symType != STT_NOTYPE && rec->symType != STT_FUNC) {
+                continue;
             }
+            out.address = dlAddr ? dlAddr : rec->address;
+            out.mangledName = cand;
+            out.offset = rec->offset;
+            out.symSize = rec->symSize;
+            out.symType = rec->symType;
+            if (expectFunction) {
+                out.sig = ParseMangledSignature(out.mangledName);
+            }
+            return true;
+        }
+        if (dlAddr) {
+            out.address = dlAddr;
+            out.mangledName = cand;
+            if (scan.baseAddr && reinterpret_cast<uintptr_t>(dlAddr) >= scan.baseAddr) {
+                out.offset = reinterpret_cast<uintptr_t>(dlAddr) - scan.baseAddr;
+            }
+            if (expectFunction) {
+                out.sig = ParseMangledSignature(out.mangledName);
+            }
+            return true;
         }
     }
 
@@ -258,7 +311,6 @@ bool resolveSymbol(
     return false;
 }
 
-// Skips an Itanium C++ ABI nested name or source-name component starting at pos.
 bool skipItaniumNameOrNested(const std::string& s, size_t& pos) {
     if (pos >= s.size()) return false;
     if (s[pos] == 'N') {
@@ -316,13 +368,11 @@ MangledSignatureInfo ParseMangledSignature(const std::string& mangledName) {
     }
 
     if (pos >= mangledName.size()) {
-        // Data symbol (no parameter list)
         return info;
     }
 
     info.rawSuffix = mangledName.substr(pos);
 
-    // Zero-argument function: suffix == "v"
     if (info.rawSuffix == "v") {
         info.valid = true;
         info.paramCount = 0;
@@ -339,7 +389,6 @@ MangledSignatureInfo ParseMangledSignature(const std::string& mangledName) {
         char c = mangledName[i];
 
         if (c == 'P') {
-            // Pointer type (always 32-bit word in ARM32 AAPCS)
             ++i;
             while (i < mangledName.size() &&
                    (mangledName[i] == 'K' || mangledName[i] == 'V' || mangledName[i] == 'r')) {
@@ -361,9 +410,7 @@ MangledSignatureInfo ParseMangledSignature(const std::string& mangledName) {
                 }
             }
 
-            // Consume pointee encoding
             if (pointee == 'P') {
-                // Pointer to pointer: consume nested pointers + base
                 while (i < mangledName.size() &&
                        (mangledName[i] == 'P' || mangledName[i] == 'K' ||
                         mangledName[i] == 'V' || mangledName[i] == 'r')) {
@@ -385,7 +432,6 @@ MangledSignatureInfo ParseMangledSignature(const std::string& mangledName) {
                 while (i < mangledName.size() && mangledName[i] != '_') ++i;
                 if (i < mangledName.size()) ++i;
             } else {
-                // Builtin scalar pointee (t, c, w, v, i, j, etc.)
                 ++i;
             }
 
@@ -394,7 +440,6 @@ MangledSignatureInfo ParseMangledSignature(const std::string& mangledName) {
             continue;
         }
 
-        // 32-bit or smaller scalar integer/bool types in ARM32 AAPCS
         if (c == 'b' || c == 'c' || c == 'a' || c == 'h' ||
             c == 's' || c == 't' || c == 'i' || c == 'j' ||
             c == 'l' || c == 'm' || c == 'w') {
@@ -404,24 +449,31 @@ MangledSignatureInfo ParseMangledSignature(const std::string& mangledName) {
             continue;
         }
 
-        // Substitution (S_, S0_, S1_, ...) - commonly repeats an earlier pointer type like Pt/PKt
+        // Enum / named type (e.g., 11eWeaponType) passed as 32-bit int in ARM32 AAPCS
+        if (std::isdigit(static_cast<unsigned char>(c))) {
+            size_t save = i;
+            if (skipItaniumNameOrNested(mangledName, i)) {
+                prevWasPtr.push_back(false);
+                ++count;
+                continue;
+            }
+            i = save;
+            allScalar = false;
+            break;
+        }
+
         if (c == 'S') {
             ++i;
-            size_t subIdx = 0;
             bool hasDigits = false;
             while (i < mangledName.size() && mangledName[i] != '_') {
                 hasDigits = true;
-                if (std::isdigit(static_cast<unsigned char>(mangledName[i]))) {
-                    subIdx = subIdx * 36 + static_cast<size_t>(mangledName[i] - '0');
-                }
                 ++i;
             }
             if (i >= mangledName.size() || mangledName[i] != '_') {
                 allScalar = false;
                 break;
             }
-            ++i; // consume '_'
-            // Conservative: only accept substitution if previous params were pointers (32-bit)
+            ++i;
             bool safeSub = false;
             for (bool p : prevWasPtr) {
                 if (p) { safeSub = true; break; }
@@ -433,7 +485,6 @@ MangledSignatureInfo ParseMangledSignature(const std::string& mangledName) {
             continue;
         }
 
-        // Float/double/64-bit/struct-by-value/reference -> NOT simple 32-bit integer AAPCS!
         allScalar = false;
         break;
     }
@@ -458,21 +509,30 @@ bool InitGtAvcSymbols() {
     for (int attempt = 0; attempt < 240; ++attempt) {
         scan.found = false;
         scan.symbols.clear();
+        findTargetInProcMaps(scan.mapsBaseHint, scan.mapsPathHint);
         dl_iterate_phdr(phdrCallback, &scan);
 
-        if (scan.found) {
-            handle = dlopen(kTargetLib, RTLD_NOW | RTLD_NOLOAD);
+        if (scan.found && !scan.symbols.empty()) {
+            // Try real full path first (critical because libGTAVC.so v1.07 has DT_SONAME=".so")
+            if (!scan.loadedPath.empty()) {
+                handle = dlopen(scan.loadedPath.c_str(), RTLD_NOW | RTLD_NOLOAD);
+            }
+            if (!handle) {
+                handle = dlopen(kTargetLib, RTLD_NOW | RTLD_NOLOAD);
+            }
+            if (!handle && !scan.loadedPath.empty()) {
+                handle = dlopen(scan.loadedPath.c_str(), RTLD_NOW);
+            }
             if (!handle) {
                 handle = dlopen(kTargetLib, RTLD_NOW);
             }
-            if (handle) {
-                break;
-            }
+            // Proceed even if dlopen returns nullptr because ELF .dynsym scan already has exact addresses!
+            break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 
-    if (!scan.found || !handle) {
+    if (!scan.found || scan.symbols.empty()) {
         MyModLogStep("SYM_TIMEOUT", "Timed out waiting for %s", kTargetLib);
         return false;
     }
@@ -483,43 +543,34 @@ bool InitGtAvcSymbols() {
     MyModSetTargetLibBase(scan.baseAddr);
     g_gtavcLoaded.store(true, std::memory_order_release);
 
-    MyModLogStep("LIB_FOUND", "Found %s path=%s base=0x%08x dynsyms=%zu",
+    MyModLogStep("LIB_FOUND", "Found %s path=%s base=0x%08x dynsyms=%zu dlHandle=%p",
                  kTargetLib,
                  scan.loadedPath.c_str(),
                  static_cast<unsigned>(scan.baseAddr),
-                 scan.symbols.size());
+                 scan.symbols.size(),
+                 handle);
 
-    // Log all candidate CMessages/CHud/CGame symbols actually exported by this libGTAVC.so build
-    // (critical for diagnosing v1.07 vs v1.09 vs v1.12 ABI differences)
-    MyModLogRaw("--- Exported CMessages / CHud / CGame::Process candidates in libGTAVC.so ---");
-    int dumpCount = 0;
-    for (const auto& rec : scan.symbols) {
-        if (startsWith(rec.name, "_ZN9CMessages10AddMessage") ||
-            startsWith(rec.name, "_ZN9CMessages15AddMessageJumpQ") ||
-            startsWith(rec.name, "_ZN9CMessages13AddBigMessage") ||
-            startsWith(rec.name, "_ZN4CHud10SetMessage") ||
-            startsWith(rec.name, "_ZN4CHud14SetHelpMessage") ||
-            startsWith(rec.name, "_ZN5CGame7Process") ||
-            startsWith(rec.name, "_ZN6CTimer6Update")) {
-            MyModLogRaw("  CAND: %s | addr=0x%08x | off=0x%08x | sz=%zu | type=%u | isa=%s",
-                        rec.name.c_str(),
-                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(rec.address)),
-                        static_cast<unsigned>(rec.offset),
-                        rec.symSize,
-                        static_cast<unsigned>(rec.symType),
-                        (reinterpret_cast<uintptr_t>(rec.address) & 1u) ? "Thumb" : "ARM");
-            if (++dumpCount >= 40) break;
-        }
-    }
+    // 1. Core game loop & timer
+    resolveSymbol(g_symbols.gameProcess, "CGame::Process", true, handle, scan,
+        {"_ZN5CGame7ProcessEv"},
+        {"_ZN5CGame7ProcessEv"});
 
-    // Resolve all required symbols
+    resolveSymbol(g_symbols.timerUpdate, "CTimer::Update", true, handle, scan,
+        {"_ZN6CTimer6UpdateEv"},
+        {"_ZN6CTimer6UpdateEv"});
+
     resolveSymbol(g_symbols.ms_fTimeScale, "CTimer::ms_fTimeScale", false, handle, scan,
         {"_ZN6CTimer13ms_fTimeScaleE"},
         {"_ZN6CTimer13ms_fTimeScaleE"});
 
+    // 2. Player & world
     resolveSymbol(g_symbols.worldPlayers, "CWorld::Players", false, handle, scan,
         {"_ZN6CWorld7PlayersE"},
         {"_ZN6CWorld7PlayersE"});
+
+    resolveSymbol(g_symbols.worldPlayerInFocus, "CWorld::PlayerInFocus", false, handle, scan,
+        {"_ZN6CWorld13PlayerInFocusE"},
+        {"_ZN6CWorld13PlayerInFocusE"});
 
     resolveSymbol(g_symbols.findPlayerPed, "FindPlayerPed", true, handle, scan,
         {"_Z13FindPlayerPedv", "_Z13FindPlayerPedi"},
@@ -529,13 +580,34 @@ bool InitGtAvcSymbols() {
         {"_Z17FindPlayerVehiclev", "_Z17FindPlayerVehicleib", "_Z17FindPlayerVehiclei"},
         {"_Z17FindPlayerVehicle"});
 
+    resolveSymbol(g_symbols.findPlayerCoors, "FindPlayerCoors", true, handle, scan,
+        {"_Z15FindPlayerCoorsv"},
+        {"_Z15FindPlayerCoors"});
+
+    resolveSymbol(g_symbols.worldAdd, "CWorld::Add", true, handle, scan,
+        {"_ZN6CWorld3AddEP7CEntity"},
+        {"_ZN6CWorld3AddEP7CEntity"});
+
+    // 3. Weapons & streaming
     resolveSymbol(g_symbols.pedGiveWeapon, "CPed::GiveWeapon", true, handle, scan,
         {"_ZN4CPed10GiveWeaponE11eWeaponTypejb", "_ZN4CPed10GiveWeaponE11eWeaponTypeib"},
         {"_ZN4CPed10GiveWeaponE"});
 
+    resolveSymbol(g_symbols.pedSetAmmo, "CPed::SetAmmo", true, handle, scan,
+        {"_ZN4CPed7SetAmmoE11eWeaponTypej", "_ZN4CPed7SetAmmoE11eWeaponTypei"},
+        {"_ZN4CPed7SetAmmoE"});
+
     resolveSymbol(g_symbols.pedSetCurrentWeapon, "CPed::SetCurrentWeapon", true, handle, scan,
         {"_ZN4CPed16SetCurrentWeaponE11eWeaponType", "_ZN4CPed16SetCurrentWeaponEi"},
         {"_ZN4CPed16SetCurrentWeaponE"});
+
+    resolveSymbol(g_symbols.pedClearWeapons, "CPed::ClearWeapons", true, handle, scan,
+        {"_ZN4CPed12ClearWeaponsEv"},
+        {"_ZN4CPed12ClearWeaponsE"});
+
+    resolveSymbol(g_symbols.getWeaponInfo, "CWeaponInfo::GetWeaponInfo", true, handle, scan,
+        {"_ZN11CWeaponInfo13GetWeaponInfoE11eWeaponType"},
+        {"_ZN11CWeaponInfo13GetWeaponInfoE"});
 
     resolveSymbol(g_symbols.requestModel, "CStreaming::RequestModel", true, handle, scan,
         {"_ZN10CStreaming12RequestModelEii"},
@@ -545,27 +617,93 @@ bool InitGtAvcSymbols() {
         {"_ZN10CStreaming22LoadAllRequestedModelsEb"},
         {"_ZN10CStreaming22LoadAllRequestedModelsE"});
 
-    resolveSymbol(g_symbols.createCarForScript, "CCarCtrl::CreateCarForScript", true, handle, scan,
-        {"_ZN8CCarCtrl18CreateCarForScriptEi7CVectorh", "_ZN8CCarCtrl18CreateCarForScriptEi7CVectorb"},
-        {"_ZN8CCarCtrl18CreateCarForScriptE"});
+    resolveSymbol(g_symbols.setModelIsDeletable, "CStreaming::SetModelIsDeletable", true, handle, scan,
+        {"_ZN10CStreaming19SetModelIsDeletableEi"},
+        {"_ZN10CStreaming19SetModelIsDeletableE"});
 
-    resolveSymbol(g_symbols.worldAdd, "CWorld::Add", true, handle, scan,
-        {"_ZN6CWorld3AddEP7CEntity"},
-        {"_ZN6CWorld3AddEP7CEntity"});
+    // 4. Built-in GTA:VC v1.07 cheat functions (global C++ functions in libGTAVC.so)
+    resolveSymbol(g_symbols.healthCheat, "HealthCheat", true, handle, scan,
+        {"_Z11HealthCheath", "_Z11HealthCheatv"},
+        {"_Z11HealthCheat"});
 
-    // Subtitle functions (supporting UCS-2 Pt/PKt and ASCII/UTF-8 Pc/PKc + 1..5 args across v1.07-v1.12)
+    resolveSymbol(g_symbols.armourCheat, "ArmourCheat", true, handle, scan,
+        {"_Z11ArmourCheatv"},
+        {"_Z11ArmourCheat"});
+
+    resolveSymbol(g_symbols.weaponCheat1, "WeaponCheat1", true, handle, scan,
+        {"_Z12WeaponCheat1v"},
+        {"_Z12WeaponCheat1"});
+
+    resolveSymbol(g_symbols.weaponCheat2, "WeaponCheat2", true, handle, scan,
+        {"_Z12WeaponCheat2v"},
+        {"_Z12WeaponCheat2"});
+
+    resolveSymbol(g_symbols.weaponCheat3, "WeaponCheat3", true, handle, scan,
+        {"_Z12WeaponCheat3v"},
+        {"_Z12WeaponCheat3"});
+
+    resolveSymbol(g_symbols.vehicleCheat, "VehicleCheat", true, handle, scan,
+        {"_Z12VehicleCheati"},
+        {"_Z12VehicleCheat"});
+
+    resolveSymbol(g_symbols.tankCheat, "TankCheat", true, handle, scan,
+        {"_Z9TankCheatv"},
+        {"_Z9TankCheat"});
+
+    resolveSymbol(g_symbols.wantedLevelUpCheat, "WantedLevelUpCheat", true, handle, scan,
+        {"_Z18WantedLevelUpCheatv"},
+        {"_Z18WantedLevelUpCheat"});
+
+    resolveSymbol(g_symbols.wantedLevelDownCheat, "WantedLevelDownCheat", true, handle, scan,
+        {"_Z20WantedLevelDownCheatv"},
+        {"_Z20WantedLevelDownCheat"});
+
+    resolveSymbol(g_symbols.sunnyWeatherCheat, "SunnyWeatherCheat", true, handle, scan,
+        {"_Z17SunnyWeatherCheatv"},
+        {"_Z17SunnyWeatherCheat"});
+
+    resolveSymbol(g_symbols.rainyWeatherCheat, "RainyWeatherCheat", true, handle, scan,
+        {"_Z17RainyWeatherCheatv"},
+        {"_Z17RainyWeatherCheat"});
+
+    resolveSymbol(g_symbols.foggyWeatherCheat, "FoggyWeatherCheat", true, handle, scan,
+        {"_Z17FoggyWeatherCheatv"},
+        {"_Z17FoggyWeatherCheat"});
+
+    resolveSymbol(g_symbols.cloudyWeatherCheat, "CloudyWeatherCheat", true, handle, scan,
+        {"_Z18CloudyWeatherCheatv"},
+        {"_Z18CloudyWeatherCheat"});
+
+    // 5. Wanted, Vehicle Fix, Weather direct helpers
+    resolveSymbol(g_symbols.wantedCheatLevel, "CWanted::CheatWantedLevel", true, handle, scan,
+        {"_ZN7CWanted16CheatWantedLevelEi"},
+        {"_ZN7CWanted16CheatWantedLevelE"});
+
+    resolveSymbol(g_symbols.wantedSetLevel, "CWanted::SetWantedLevel", true, handle, scan,
+        {"_ZN7CWanted14SetWantedLevelEi"},
+        {"_ZN7CWanted14SetWantedLevelE"});
+
+    resolveSymbol(g_symbols.automobileFix, "CAutomobile::Fix", true, handle, scan,
+        {"_ZN11CAutomobile3FixEv"},
+        {"_ZN11CAutomobile3FixE"});
+
+    resolveSymbol(g_symbols.bikeFix, "CBike::Fix", true, handle, scan,
+        {"_ZN5CBike3FixEv"},
+        {"_ZN5CBike3FixE"});
+
+    resolveSymbol(g_symbols.forceWeatherNow, "CWeather::ForceWeatherNow", true, handle, scan,
+        {"_ZN8CWeather15ForceWeatherNowEs"},
+        {"_ZN8CWeather15ForceWeatherNowE"});
+
+    // 6. Subtitle functions (exact v1.07 signatures first)
     resolveSymbol(g_symbols.messagesAddMessage, "CMessages::AddMessage", true, handle, scan,
         {
             "_ZN9CMessages10AddMessageEPtjt",
             "_ZN9CMessages10AddMessageEPKtjt",
             "_ZN9CMessages10AddMessageEPtjj",
             "_ZN9CMessages10AddMessageEPtjtbb",
-            "_ZN9CMessages10AddMessageEPKtjtbb",
-            "_ZN9CMessages10AddMessageEPtjtb",
             "_ZN9CMessages10AddMessageEPcjt",
             "_ZN9CMessages10AddMessageEPKcjt",
-            "_ZN9CMessages10AddMessageEPcjtbb",
-            "_ZN9CMessages10AddMessageEPKcjtbb",
         },
         {"_ZN9CMessages10AddMessageE"},
         {"WithNumber", "WithString", "JumpQ", "Soon"});
@@ -576,12 +714,8 @@ bool InitGtAvcSymbols() {
             "_ZN9CMessages15AddMessageJumpQEPKtjt",
             "_ZN9CMessages15AddMessageJumpQEPtjj",
             "_ZN9CMessages15AddMessageJumpQEPtjtbb",
-            "_ZN9CMessages15AddMessageJumpQEPKtjtbb",
-            "_ZN9CMessages15AddMessageJumpQEPtjtb",
             "_ZN9CMessages15AddMessageJumpQEPcjt",
             "_ZN9CMessages15AddMessageJumpQEPKcjt",
-            "_ZN9CMessages15AddMessageJumpQEPcjtbb",
-            "_ZN9CMessages15AddMessageJumpQEPKcjtbb",
         },
         {"_ZN9CMessages15AddMessageJumpQE"},
         {"WithNumber", "WithString"});
@@ -608,29 +742,15 @@ bool InitGtAvcSymbols() {
 
     resolveSymbol(g_symbols.hudSetHelpMessage, "CHud::SetHelpMessage", true, handle, scan,
         {
-            "_ZN4CHud14SetHelpMessageEPtbb",
             "_ZN4CHud14SetHelpMessageEPtbbb",
+            "_ZN4CHud14SetHelpMessageEPtbb",
             "_ZN4CHud14SetHelpMessageEPtbbbb",
-            "_ZN4CHud14SetHelpMessageEPKtbb",
             "_ZN4CHud14SetHelpMessageEPKtbbb",
-            "_ZN4CHud14SetHelpMessageEPKtbbbb",
-            "_ZN4CHud14SetHelpMessageEPKcbb",
             "_ZN4CHud14SetHelpMessageEPKcbbb",
-            "_ZN4CHud14SetHelpMessageEPKcbbbb",
-            "_ZN4CHud14SetHelpMessageEPcbb",
-            "_ZN4CHud14SetHelpMessageEPcbbb",
         },
         {"_ZN4CHud14SetHelpMessageE"});
 
-    // Game loop & mission script state
-    resolveSymbol(g_symbols.gameProcess, "CGame::Process", true, handle, scan,
-        {"_ZN5CGame7ProcessEv"},
-        {"_ZN5CGame7ProcessEv"});
-
-    resolveSymbol(g_symbols.timerUpdate, "CTimer::Update", true, handle, scan,
-        {"_ZN6CTimer6UpdateEv"},
-        {"_ZN6CTimer6UpdateEv"});
-
+    // 7. Mission script state
     resolveSymbol(g_symbols.onAMissionFlag, "CTheScripts::OnAMissionFlag", false, handle, scan,
         {"_ZN11CTheScripts14OnAMissionFlagE"},
         {"_ZN11CTheScripts14OnAMissionFlagE"});
@@ -643,37 +763,60 @@ bool InitGtAvcSymbols() {
         {"_ZN11CTheScripts14pActiveScriptsE"},
         {"_ZN11CTheScripts14pActiveScriptsE"});
 
-    MyModLogStep("SYM_RESOLVED", "Symbol resolution finished; dumping summary table");
+    MyModLogStep("SYM_RESOLVED", "Symbol resolution finished; dumping v1.07 summary table");
     DumpGtAvcSymbolsLog();
     return true;
 }
 
 void DumpGtAvcSymbolsLog() {
     const GtAvcSymbolEntry* entries[] = {
+        &g_symbols.gameProcess,
+        &g_symbols.timerUpdate,
         &g_symbols.ms_fTimeScale,
         &g_symbols.worldPlayers,
+        &g_symbols.worldPlayerInFocus,
         &g_symbols.findPlayerPed,
         &g_symbols.findPlayerVehicle,
+        &g_symbols.findPlayerCoors,
+        &g_symbols.worldAdd,
         &g_symbols.pedGiveWeapon,
+        &g_symbols.pedSetAmmo,
         &g_symbols.pedSetCurrentWeapon,
+        &g_symbols.pedClearWeapons,
+        &g_symbols.getWeaponInfo,
         &g_symbols.requestModel,
         &g_symbols.loadAllRequestedModels,
-        &g_symbols.createCarForScript,
-        &g_symbols.worldAdd,
+        &g_symbols.setModelIsDeletable,
+        &g_symbols.healthCheat,
+        &g_symbols.armourCheat,
+        &g_symbols.weaponCheat1,
+        &g_symbols.weaponCheat2,
+        &g_symbols.weaponCheat3,
+        &g_symbols.vehicleCheat,
+        &g_symbols.tankCheat,
+        &g_symbols.wantedLevelUpCheat,
+        &g_symbols.wantedLevelDownCheat,
+        &g_symbols.sunnyWeatherCheat,
+        &g_symbols.rainyWeatherCheat,
+        &g_symbols.foggyWeatherCheat,
+        &g_symbols.cloudyWeatherCheat,
+        &g_symbols.wantedCheatLevel,
+        &g_symbols.wantedSetLevel,
+        &g_symbols.automobileFix,
+        &g_symbols.bikeFix,
+        &g_symbols.forceWeatherNow,
         &g_symbols.messagesAddMessage,
         &g_symbols.messagesAddMessageJumpQ,
         &g_symbols.messagesAddBigMessage,
         &g_symbols.hudSetMessage,
         &g_symbols.hudSetHelpMessage,
-        &g_symbols.gameProcess,
-        &g_symbols.timerUpdate,
         &g_symbols.onAMissionFlag,
         &g_symbols.scriptSpace,
         &g_symbols.pActiveScripts,
     };
 
     MyModLogRaw("------------------------------------------------------------");
-    MyModLogRaw("=== libMyMod.so Symbol & Hook Summary (base=0x%08x, dynsyms=%zu) ===",
+    MyModLogRaw("=== libMyMod.so v1.07 Symbol & Hook Summary (base=0x%08x, dynsyms=%zu) ===",
                 static_cast<unsigned>(g_symbols.baseAddress),
                 g_symbols.totalDynSymsScanned);
 
@@ -682,7 +825,7 @@ void DumpGtAvcSymbolsLog() {
         if (e->address) ++foundCount;
         uintptr_t addr = reinterpret_cast<uintptr_t>(e->address);
         const char* isa = e->address ? ((addr & 1u) ? "Thumb" : "ARM") : "-";
-        MyModLogRaw("[%-9s] %-30s | addr=0x%08x | off=0x%08x | sz=%4zu | %-5s | hook=%-3s | args=%d(%s) | sym=%s",
+        MyModLogRaw("[%-9s] %-30s | addr=0x%08x | off=0x%08x | sz=%4zu | %-5s | hook=%-3s | args=%d | sym=%s",
                     e->address ? "FOUND" : "NOT_FOUND",
                     e->logicalName,
                     static_cast<unsigned>(addr),
@@ -691,11 +834,46 @@ void DumpGtAvcSymbolsLog() {
                     isa,
                     e->hooked ? "YES" : "NO",
                     e->sig.paramCount,
-                    e->sig.valid ? (e->sig.allScalarOrPtr ? "OK" : "NONSCALAR") : "-",
                     e->mangledName.empty() ? "-" : e->mangledName.c_str());
     }
 
     MyModLogRaw("Summary: %d / %zu symbols resolved.",
                 foundCount, sizeof(entries) / sizeof(entries[0]));
+    MyModLogRaw("=== Verified libGTAVC.so v1.07 Struct Byte Offsets ===");
+    MyModLogRaw("  CPlayerInfo (sizeof=0x%x): m_pPed=+0x%x, m_nMoney=+0x%x, m_nDisplayMoney=+0x%x, m_nMaxHealth=+0x%x, m_nMaxArmour=+0x%x",
+                static_cast<unsigned>(GtAvcOffsets::kPlayerInfoSize),
+                static_cast<unsigned>(GtAvcOffsets::kPlayerInfoPed),
+                static_cast<unsigned>(GtAvcOffsets::kPlayerInfoMoney),
+                static_cast<unsigned>(GtAvcOffsets::kPlayerInfoDisplayMoney),
+                static_cast<unsigned>(GtAvcOffsets::kPlayerInfoMaxHealth),
+                static_cast<unsigned>(GtAvcOffsets::kPlayerInfoMaxArmour));
+    MyModLogRaw("  CPed/CPlayerPed: m_pos=+0x%x, proofs=+0x%x(0x%02x)/+0x%x(0x%02x), m_fHealth=+0x%x, m_fArmour=+0x%x, m_pMyVehicle=+0x%x, m_bInVehicle=+0x%x",
+                static_cast<unsigned>(GtAvcOffsets::kEntityPos),
+                static_cast<unsigned>(GtAvcOffsets::kEntityFlags56),
+                static_cast<unsigned>(GtAvcOffsets::kProofMask56),
+                static_cast<unsigned>(GtAvcOffsets::kEntityFlags57),
+                static_cast<unsigned>(GtAvcOffsets::kProofMask57),
+                static_cast<unsigned>(GtAvcOffsets::kPedHealth),
+                static_cast<unsigned>(GtAvcOffsets::kPedArmour),
+                static_cast<unsigned>(GtAvcOffsets::kPedMyVehicle),
+                static_cast<unsigned>(GtAvcOffsets::kPedInVehicle));
+    MyModLogRaw("  CPed Weapons: m_aWeapons=+0x%x (count=%zu, stride=0x%x: type=+0x%x state=+0x%x clip=+0x%x total=+0x%x), curWep=+0x%x, m_pWanted=+0x%x(level=+0x%x)",
+                static_cast<unsigned>(GtAvcOffsets::kPedWeaponsArray),
+                GtAvcOffsets::kPedWeaponSlotCount,
+                static_cast<unsigned>(GtAvcOffsets::kWeaponStructSize),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponType),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponState),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponAmmoInClip),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponTotalAmmo),
+                static_cast<unsigned>(GtAvcOffsets::kPedCurrentWeapon),
+                static_cast<unsigned>(GtAvcOffsets::kPlayerPedWanted),
+                static_cast<unsigned>(GtAvcOffsets::kWantedLevel));
+    MyModLogRaw("  CVehicle: m_fHealth=+0x%x, m_nVehicleClass=+0x%x | CWeaponInfo: clip=+0x%x, model1=+0x%x, model2=+0x%x, slot=+0x%x",
+                static_cast<unsigned>(GtAvcOffsets::kVehicleHealth),
+                static_cast<unsigned>(GtAvcOffsets::kVehicleClass),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponInfoClipSize),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponInfoModelId1),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponInfoModelId2),
+                static_cast<unsigned>(GtAvcOffsets::kWeaponInfoSlot));
     MyModLogRaw("------------------------------------------------------------");
 }

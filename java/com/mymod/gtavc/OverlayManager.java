@@ -44,8 +44,12 @@ public class OverlayManager {
     public static native void nativeAddMoney(int amount);
     public static native void nativeSetGodMode(boolean enabled);
     public static native void nativeSetInfiniteAmmo(boolean enabled);
+    public static native void nativeSetNeverWanted(boolean enabled);
+    public static native void nativeClearWanted();
     public static native void nativeGiveAllWeapons();
     public static native void nativeSpawnVehicle(int modelId);
+    public static native void nativeFixVehicle();
+    public static native void nativeSetWeather(int weatherIndex);
     public static native void nativePassMission();
     public static native void nativeSetTimeScale(float scale);
     public static native void nativeSelectWeapon(int weaponId);
@@ -455,6 +459,17 @@ public class OverlayManager {
                     }
                 }));
 
+        body.addView(createSwitchRow("Không bị cảnh sát truy nã (Never Wanted)", false,
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean isChecked) {
+                        try {
+                            nativeSetNeverWanted(isChecked);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }));
+
         body.addView(createSwitchRow("Phụ đề nổi Android (Tiếng Việt)", mSubtitleEnabled,
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
@@ -518,6 +533,73 @@ public class OverlayManager {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         actionRow.addView(passMissionBtn, halfLp2);
         body.addView(actionRow);
+
+        // --- Section 3b: Truy nã, Sửa xe & Thời tiết ---
+        body.addView(createSectionHeader("TRUY NÃ, SỬA XE & THỜI TIẾT"));
+        LinearLayout utilRow1 = new LinearLayout(mActivity);
+        utilRow1.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button clearWantedBtn = createStyledButton("Xóa sao truy nã", 0xFF0288D1);
+        clearWantedBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    nativeClearWanted();
+                    Toast.makeText(mActivity, "Đã xóa toàn bộ sao truy nã!", Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        LinearLayout.LayoutParams utilLp1 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        utilLp1.rightMargin = dp(8);
+        utilRow1.addView(clearWantedBtn, utilLp1);
+
+        Button fixCarBtn = createStyledButton("Sửa xe đang lái", 0xFF00897B);
+        fixCarBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    nativeFixVehicle();
+                    Toast.makeText(mActivity, "Đã sửa xe đang lái!", Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        LinearLayout.LayoutParams utilLp2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        utilRow1.addView(fixCarBtn, utilLp2);
+        body.addView(utilRow1);
+
+        LinearLayout weatherRow = new LinearLayout(mActivity);
+        weatherRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams wRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wRowLp.topMargin = dp(6);
+        weatherRow.setLayoutParams(wRowLp);
+
+        final String[] weatherNames = {"Trời nắng", "Trời mưa", "Sương mù", "Nhiều mây"};
+        final int[] weatherColors = {0xFFEF6C00, 0xFF3949AB, 0xFF546E7A, 0xFF455A64};
+        for (int wi = 0; wi < weatherNames.length; ++wi) {
+            final int wIdx = wi;
+            Button wBtn = createStyledButton(weatherNames[wi], weatherColors[wi]);
+            wBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            wBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        nativeSetWeather(wIdx);
+                        Toast.makeText(mActivity, "Thời tiết: " + weatherNames[wIdx], Toast.LENGTH_SHORT).show();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (wi + 1 < weatherNames.length) wLp.rightMargin = dp(4);
+            weatherRow.addView(wBtn, wLp);
+        }
+        body.addView(weatherRow);
 
         // --- Section 4: Gọi xe phân nhóm đầy đủ ID 130 - 236 ---
         body.addView(createSectionHeader("GỌI XE ĐẦY ĐỦ (ID 130 – 236)"));
